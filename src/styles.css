@@ -532,3 +532,22 @@ td small {
   opacity: 0.55;
   cursor: not-allowed;
 }
+.pool-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(285px,1fr)); gap:14px; }
+.pool-card { border:1px solid #e8ece9; border-radius:10px; overflow:hidden; background:#fbfcfb; }
+.pool-image { height:150px; background:#f0f4f1; display:grid; place-items:center; }
+.pool-image img { width:100%; height:100%; object-fit:cover; }
+.pool-body { padding:14px; }
+.pool-body h3 { font-size:13px; line-height:1.45; margin:8px 0; }
+.pool-body p { min-height:34px; color:#87938c; font-size:11px; margin:0 0 10px; }
+.pool-meta { color:#c46651; font-size:11px; }
+.status-pill { color:#4f8a69; background:#eaf4ee; border-radius:12px; padding:4px 8px; font-size:10px; }
+.pool-actions { display:flex; align-items:center; gap:12px; margin-top:13px; }
+.modal-backdrop { position:fixed; inset:0; background:#17231f66; display:grid; place-items:center; z-index:5; padding:24px; }
+.edit-modal { background:#fff; border-radius:14px; padding:25px; width:min(760px,100%); max-height:90vh; overflow:auto; box-shadow:0 18px 60px #17231f44; }
+.edit-layout { display:grid; grid-template-columns:0.8fr 1.2fr; gap:22px; }
+.edit-layout input,.edit-layout textarea,.edit-layout select { width:100%; border:1px solid #e0e7e2; border-radius:7px; padding:10px; font-size:12px; }
+.edit-preview { height:190px; background:#f1f4f2; border-radius:8px; overflow:hidden; margin-bottom:10px; display:grid; place-items:center; }
+.edit-preview img { width:100%; height:100%; object-fit:contain; }
+.upload-btn { display:block; text-align:center; padding:10px; cursor:pointer; }
+.upload-btn input { display:none; }
+@media (max-width:760px) { .edit-layout { grid-template-columns:1fr; } }

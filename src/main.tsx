@@ -15,9 +15,11 @@ type Product = {
   shipping?: string;
   attributes?: string[];
   captured_at: string;
+  description?: string;
+  ozon_status?: "待编辑" | "待上架" | "已提交";
 };
 const CLOUD_URL_KEY = "pdd-cloud-url";
-const tabs = ["采集工作台", "采集结果", "云端同步", "使用说明"];
+const tabs = ["采集工作台", "采集结果", "商品池", "云端同步", "使用说明"];
 type CollectorEvent =
   | { event: "ready" | "started" }
   | { event: "browser_ready" | "warning" | "error" | "exited"; message: string }
@@ -54,6 +56,8 @@ function App() {
   const [cloudToken, setCloudToken] = useState("");
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudStatus, setCloudStatus] = useState("");
+  const [pool, setPool] = useState<Product[]>(() => { try { const v = JSON.parse(localStorage.getItem("pdd-product-pool-v1") || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } });
+  const [editing, setEditing] = useState<Product | null>(null);
   const busy = cloudBusy || ["running", "opening", "stopping"].includes(phase);
   useEffect(() => {
     try {
@@ -62,6 +66,8 @@ function App() {
       E("无法保存商品库，请及时导出 CSV");
     }
   }, [products]);
+  useEffect(() => { localStorage.setItem("pdd-product-pool-v1", JSON.stringify(pool)); }, [pool]);
+  const addToPool = () => setPool(old => { const m = new Map(old.map(p => [p.product_id, p])); products.forEach(p => m.set(p.product_id, { ...p, ...m.get(p.product_id), ozon_status: m.get(p.product_id)?.ozon_status || "待编辑" })); return [...m.values()]; });
   useEffect(() => {
     const p = listen<CollectorEvent>(
       "collector-event",
@@ -250,7 +256,7 @@ function App() {
             onClick={() => T(x)}
             key={x}
           >
-            <i>{x === "采集工作台" ? "⌕" : x === "采集结果" ? "▦" : "ⓘ"}</i>
+            <i>{x === "采集工作台" ? "⌕" : x === "采集结果" ? "▦" : x === "商品池" ? "✦" : x === "云端同步" ? "⇅" : "ⓘ"}</i>
             {x}
           </button>
         ))}
@@ -447,8 +453,9 @@ function App() {
           </>
         )}
         {tab === "采集结果" && (
-          <Results products={products} exportCsv={exportCsv} />
+          <Results products={products} exportCsv={exportCsv} addToPool={addToPool} />
         )}
+        {tab === "商品池" && <ProductPool pool={pool} onEdit={setEditing} onRemove={id => setPool(old => old.filter(p => p.product_id !== id))} />}
         {tab === "云端同步" && (
           <section className="panel form-panel">
             <div className="panel-heading"><div><b>同步商品库</b><small>云端 API：xuanpin.wasapi.cn</small></div></div>
@@ -484,15 +491,18 @@ function App() {
           </section>
         )}
       </main>
+      {editing && <EditProduct item={editing} onChange={setEditing} onSave={p => { setPool(old => old.map(x => x.product_id === p.product_id ? p : x)); setEditing(null); }} onClose={() => setEditing(null)} onImage={file => { const reader = new FileReader(); reader.onload = () => setEditing(old => old ? { ...old, image_url: String(reader.result) } : old); reader.readAsDataURL(file); }} />}
     </div>
   );
 }
 function Results({
   products,
   exportCsv,
+  addToPool,
 }: {
   products: Product[];
   exportCsv: () => void;
+  addToPool?: () => void;
 }) {
   const [copyStatus, setCopyStatus] = useState<{ url: string; text: string }>();
   return (
@@ -509,6 +519,7 @@ function Results({
         >
           导出 CSV ↓
         </button>
+        {addToPool && <button className="primary" disabled={!products.length} onClick={addToPool}>全部加入商品池 →</button>}
       </div>
       {!products.length ? (
         <div className="empty">
@@ -586,5 +597,14 @@ function Results({
       )}
     </section>
   );
+}
+
+function ProductPool({ pool, onEdit, onRemove }: { pool: Product[]; onEdit: (p: Product) => void; onRemove: (id?: string) => void }) {
+  return <section className="panel results"><div className="panel-heading"><div><b>Ozon 商品池</b><small>{pool.length} 件商品 · 编辑完成后准备上架</small></div><span className="tag">本地草稿</span></div>{!pool.length ? <div className="empty"><span>✦</span><b>商品池还是空的</b><small>从采集结果加入商品开始整理</small></div> : <div className="pool-grid">{pool.map(p => <article className="pool-card" key={p.product_id}><div className="pool-image">{p.image_url && <img src={p.image_url} alt="" />}</div><div className="pool-body"><span className="status-pill">{p.ozon_status || "待编辑"}</span><h3>{p.title}</h3><p>{p.description || "尚未填写 Ozon 商品详情"}</p><div className="pool-meta">{p.price || "未定价"} · ID {p.product_id}</div><div className="pool-actions"><button className="secondary" onClick={() => onEdit(p)}>编辑商品</button><button className="copy-link" onClick={() => onRemove(p.product_id)}>移出商品池</button></div></div></article>)}</div>}</section>;
+}
+
+function EditProduct({ item, onChange, onSave, onClose, onImage }: { item: Product; onChange: (p: Product) => void; onSave: (p: Product) => void; onClose: () => void; onImage: (f: File) => void }) {
+  const set = (key: keyof Product, value: string) => onChange({ ...item, [key]: value });
+  return <div className="modal-backdrop"><section className="edit-modal"><div className="panel-heading"><div><b>编辑 Ozon 商品</b><small>商品池草稿</small></div><button className="copy-link" onClick={onClose}>关闭 ×</button></div><div className="edit-layout"><div><div className="edit-preview">{item.image_url && <img src={item.image_url} alt="商品主图" />}</div><label className="secondary upload-btn">上传/替换图片<input type="file" accept="image/*" onChange={e => e.target.files?.[0] && onImage(e.target.files[0])} /></label><label className="field-title">AI 改图指令</label><input disabled value="清爽白底，突出商品主体，适合 Ozon 主图" /><small className="hint">当前版本支持上传处理后的图片；AI 图像生成服务接入后可按指令生成。</small></div><div><label className="field-title">Ozon 商品标题</label><input value={item.title} onChange={e => set("title", e.target.value)} /><label className="field-title">售价（RUB）</label><input value={item.price || ""} onChange={e => set("price", e.target.value)} placeholder="例如 1290" /><label className="field-title">商品详情</label><textarea rows={7} value={item.description || ""} onChange={e => set("description", e.target.value)} placeholder="描述材质、尺寸、使用场景和包装内容" /><label className="field-title">准备状态</label><select value={item.ozon_status || "待编辑"} onChange={e => onChange({ ...item, ozon_status: e.target.value as Product["ozon_status"] })}><option>待编辑</option><option>待上架</option><option>已提交</option></select></div></div><div className="actions"><button className="primary" onClick={() => onSave({ ...item, ozon_status: item.ozon_status === "待编辑" ? "待上架" : item.ozon_status })}>保存商品</button><button className="secondary" onClick={onClose}>取消</button></div></section></div>;
 }
 createRoot(document.getElementById("root")!).render(<App />);
