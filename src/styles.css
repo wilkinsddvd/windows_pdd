@@ -11,7 +11,8 @@ body {
   margin: 0;
 }
 button,
-input {
+input,
+textarea {
   font: inherit;
 }
 button {
@@ -201,7 +202,8 @@ h1 {
   color: #52635a;
   margin: 13px 0 7px;
 }
-.form-panel input {
+.form-panel input,
+.form-panel textarea {
   height: 40px;
   border: 1px solid #e0e7e2;
   border-radius: 7px;
@@ -210,7 +212,8 @@ h1 {
   font-size: 12px;
   outline: none;
 }
-.form-panel input:focus {
+.form-panel input:focus,
+.form-panel textarea:focus {
   border-color: #74a98a;
 }
 .or {

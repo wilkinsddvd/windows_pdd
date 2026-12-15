@@ -66,11 +66,11 @@ fn start_login(app: AppHandle, state: State<Collector>) -> Result<(), String> {
 #[tauri::command]
 fn start_collector(
     app: AppHandle, state: State<Collector>, keyword: String, pages: u32,
-    delay: f64, max_items: u32, product_url: Option<String>, current_page: bool,
+    delay: f64, max_items: u32, product_url: Option<String>, current_page: bool, current_list: bool,
 ) -> Result<(), String> {
     send(app, state, json!({"action": "collect", "keyword": keyword, "pages": pages,
         "delay": delay, "max_items": max_items, "product_url": product_url,
-        "current_page": current_page}))
+        "current_page": current_page, "current_list": current_list}))
 }
 
 #[tauri::command]

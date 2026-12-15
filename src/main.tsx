@@ -21,7 +21,7 @@ const tabs = ["采集工作台", "采集结果", "云端同步", "使用说明"]
 type CollectorEvent =
   | { event: "ready" | "started" }
   | { event: "browser_ready" | "warning" | "error" | "exited"; message: string }
-  | { event: "page_started"; page: number }
+  | { event: "page_started"; page: number; keyword?: string }
   | { event: "product_collected"; product: Product; current: number; total: number; title: string }
   | { event: "completed"; count: number; reason: string }
   | { event: "cloud_error"; message: string }
@@ -100,7 +100,7 @@ function App() {
             item,
           ]);
           S(`已读取 ${e.current}/${e.total}：${e.title}`);
-        } else if (ev === "page_started") S(`正在读取搜索结果第 ${e.page} 页`);
+        } else if (ev === "page_started") S(`正在读取${e.keyword ? `「${e.keyword}」搜索结果` : "当前商品列表"}第 ${e.page} 页`);
         else if (ev === "warning") S(e.message);
         else if (ev === "completed") {
           Q("ready");
@@ -110,7 +110,8 @@ function App() {
                 stopped: `已停止，本轮取得 ${e.count} 件`,
                 login: "请在 Edge 完成登录后重新开始",
                 verification: "遇到验证，任务已停止；请在 Edge 处理后重新开始",
-                no_links: "此搜索页未发现可读商品链接，请改用详情链接",
+                no_links: "列表未发现可读商品链接；请确认列表已加载，或打开详情后读取当前页",
+                not_listing: "当前是商品详情页。请先在 Edge 打开品类列表，或点「读取当前页」",
                 unexpected: "页面跳转或商品 ID 不一致，任务已停止",
                 unavailable: "商品不可用",
                 not_product: "请先在采集窗口打开一个商品详情页",
@@ -135,7 +136,8 @@ function App() {
       void p.then((f) => f()).catch(() => {});
     };
   }, []);
-  const start = async (currentPage = false) => {
+  const start = async (mode: "input" | "detail" | "list" = "input") => {
+    const currentPage = mode === "detail";
     E("");
     if (
       !currentPage &&
@@ -154,12 +156,13 @@ function App() {
     Q("running");
     try {
       await invoke("start_collector", {
-        keyword: currentPage ? "" : keyword.trim(),
-        productUrl: currentPage ? null : link.trim() || null,
+        keyword: mode === "input" ? keyword.trim() : "",
+        productUrl: mode === "input" ? link.trim() || null : null,
         pages: currentPage ? 1 : pages,
         delay: currentPage ? 4 : delay,
         maxItems: currentPage ? 1 : limit,
         currentPage,
+        currentList: mode === "list",
       });
     } catch (e) {
       Q("ready");
@@ -299,15 +302,16 @@ function App() {
                   <span className="tag">本地保存</span>
                 </div>
                 <label className="field-title" htmlFor="keyword">
-                  商品关键词
+                商品品类 / 关键词
                 </label>
-                <input
+                <textarea
                   id="keyword"
-                  maxLength={120}
+                  rows={2}
+                  maxLength={1700}
                   disabled={busy}
                   value={keyword}
                   onChange={(e) => K(e.target.value)}
-                  placeholder="例如：收纳盒、露营灯、宠物用品"
+                  placeholder="例如：厨房收纳，露营灯，宠物用品（逗号或换行分隔）"
                 />
                 <div className="or">
                   <span>或直接输入商品链接</span>
@@ -324,7 +328,7 @@ function App() {
                 />
                 <div className="settings">
                   <label>
-                    搜索页数
+                    每个列表最多页数
                     <input
                       type="number"
                       min={1}
@@ -358,7 +362,7 @@ function App() {
                   <button
                     className="primary"
                     disabled={
-                      phase !== "ready" || (!keyword.trim() && !link.trim())
+                      busy || phase !== "ready" || (!keyword.trim() && !link.trim())
                     }
                     onClick={() => void start()}
                   >
@@ -374,9 +378,16 @@ function App() {
                   <button
                     className="secondary"
                     disabled={cloudBusy || phase !== "ready"}
-                    onClick={() => void start(true)}
+                    onClick={() => void start("detail")}
                   >
                     读取当前页
+                  </button>
+                  <button
+                    className="secondary"
+                    disabled={busy || phase !== "ready"}
+                    onClick={() => void start("list")}
+                  >
+                    采集当前品类列表
                   </button>
                   <button
                     className="stop"
@@ -394,7 +405,7 @@ function App() {
                   </button>
                 </div>
                 <small className="hint">
-                  在应用打开的 Edge 标签页中登录并进入商品页后，可以直接点「读取当前页」。
+                  可输入多个品类名称按搜索词批量采集，或在采集窗口打开拼多多品类页后点「采集当前品类列表」。商品详情链接优先于搜索词。
                 </small>
               </section>
               <section className="panel info-panel">
@@ -463,6 +474,7 @@ function App() {
                 中进入商品详情页，点击「读取当前页」；也可粘贴详情链接或输入关键词。
               </li>
               <li>搜索模式会从结果页寻找可见商品链接，再依次读取详情。</li>
+              <li>也可在同一个 Edge 标签页内打开品类列表，再点「采集当前品类列表」。</li>
               <li>在结果区查看记录并导出 CSV。</li>
             </ol>
             <p>

@@ -6,7 +6,8 @@
 
 1. 在工作台打开 Edge；如页面要求登录，手动登录。
 2. 在应用打开的 Edge 标签页中进入商品详情，回到工作台点击「读取当前页」。这一步不会刷新浏览器页面。也可以粘贴详情链接后点击「开始采集」；分享短链请先在 Edge 打开。
-3. 关键词采集是实验功能。程序从渲染后的搜索结果中读取商品链接，有明确的「下一页」链接才会翻页。未发现链接时，可回到详情页使用「读取当前页」。
+3. 可在品类/关键词框中输入一个或多个搜索词，以逗号或换行分隔；程序逐项读取渲染后的搜索结果，按可见的「下一页」链接翻页，再打开商品详情。每轮最多处理 20 个搜索词和 100 件商品。未发现商品链接时，可回到详情页使用「读取当前页」。
+   也可在应用打开的 Edge 标签页中进入拼多多品类列表，等商品加载后点击「采集当前品类列表」，直接使用当前页面作为入口。
 4. 在本地商品库查看结果或导出 CSV。登录或验证页会结束本轮任务，已采集数据仍会保留。
 
 字段口径和待验证事项见 [页面字段分析](docs/pinduoduo-pages.md)。
@@ -33,7 +34,7 @@ Edge WebDriver 由 Selenium Manager 查找或下载；在离线环境，可预�
 .\build-windows.ps1
 ```
 
-脚本通过 PyInstaller 打包采集进程，生成的 NSIS 安装程序在 `src-tauri/target/release/bundle/nsis/`。Windows 打包配置由 Tauri 自动载入。发布 `v*` 版本标签后，GitHub Actions 会构建 Windows 安装包并附加到 GitHub Release。也可手动运行 `Windows desktop build` 工作流生成临时构建产物。安装后的采集器不另需 Python。
+脚本通过 PyInstaller 打包采集进程，并显式收集 Selenium 的 Edge WebDriver 模块，生成的 NSIS 安装程序在 `src-tauri/target/release/bundle/nsis/`。Windows 打包配置由 Tauri 自动载入。发布 `v*` 版本标签后，GitHub Actions 会构建 Windows 安装包并附加到 GitHub Release。也可手动运行 `Windows desktop build` 工作流生成构建产物。安装后的采集器不另需 Python。
 
 ## 验证
 
@@ -43,7 +44,7 @@ npm run build
 python3 -m unittest discover -s tests -v
 ```
 
-离线测试覆盖本地进程握手、详情链接校验、模拟页面的字段提取、登录/验证页判断和取消逻辑。已检查公开搜索入口和真实商品链接的初始 HTML，并用未登录的独立 Edge 会话确认该商品链接进入登录页。当前环境没有 Rust 工具链，尚未验证登录后的真实商品字段和 Windows 安装包。
+离线测试覆盖本地进程握手、详情链接校验、多个搜索词解析、模拟页面的字段提取、登录/验证页判断和取消逻辑。需要在已登录的 Edge 浏览器中运行采集；搜索结果是否能读取取决于拼多多当前展示的页面链接。遇到登录或验证时，程序会停止并提示在 Edge 中人工处理。
 
 ## 云端 API（xuanpin.wasapi.cn）
 

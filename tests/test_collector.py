@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 COLLECTOR = Path(__file__).resolve().parents[1] / 'src-tauri/collector/pdd_collector.py'
 sys.path.insert(0, str(COLLECTOR.parent))
-from pdd_collector import EXTRACT, HOME, Worker, product_id  # noqa: E402
+from pdd_collector import EXTRACT, HOME, Worker, product_id, search_terms  # noqa: E402
 
 
 class CollectorTest(unittest.TestCase):
@@ -18,6 +18,11 @@ class CollectorTest(unittest.TestCase):
                     HOME + 'goods.html?goods_id=12&goods_id=13', HOME + 'login.html?goods_id=12345'):
             with self.subTest(url=url):
                 self.assertIsNone(product_id(url))
+
+    def test_multiple_category_search_terms(self):
+        self.assertEqual(search_terms('厨房收纳，露营灯\n宠物用品;露营灯'),
+                         ['厨房收纳', '露营灯', '宠物用品'])
+        self.assertEqual(len(search_terms(','.join(f'类目{i}' for i in range(30)))), 20)
 
     def test_protocol(self):
         result = subprocess.run([sys.executable, str(COLLECTOR)], text=True, check=True,
@@ -93,6 +98,27 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
         worker.emit = lambda event, **data: events.append((event, data))
         worker.collect({'current_page': True})
         self.assertEqual(events[-1], ('completed', {'count': 0, 'reason': 'login'}))
+
+    def test_current_category_list_follows_next_page_and_deduplicates(self):
+        worker = Worker()
+        first, second = HOME + 'category.html', HOME + 'category.html?page=2'
+        item1, item2 = (HOME + 'goods.html?goods_id=' + pid for pid in ('123', '456'))
+        worker.driver = SimpleNamespace(current_url=first)
+        visited, events = [], []
+        worker.emit = lambda event, **data: events.append((event, data))
+        worker.inspect_current = lambda detail: {'state': 'ok', 'links': [item1], 'next': second}
+
+        def inspect(url, delay, detail):
+            visited.append(url)
+            worker.driver.current_url = url
+            if not detail:
+                return {'state': 'ok', 'links': [item1, item2], 'next': first}
+            return {'state': 'ok', 'product_id': product_id(url), 'title': '测试商品', 'image_url': ''}
+
+        worker.inspect = inspect
+        worker.collect({'current_list': True, 'pages': 3})
+        self.assertEqual(visited, [second, item1, item2])
+        self.assertEqual(events[-1], ('completed', {'count': 2, 'reason': 'done'}))
 
     def test_cancel_before_navigation(self):
         worker = Worker()

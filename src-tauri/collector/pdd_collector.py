@@ -37,6 +37,18 @@ def product_id(value):
     return ids[0] if len(ids) == 1 and re.fullmatch(r'[1-9][0-9]{0,19}', ids[0]) else None
 
 
+def search_terms(value):
+    """Accept one or several user-provided category/search phrases."""
+    return list(dict.fromkeys(term.strip()[:80] for term in re.split(r'[,，;；\n\r]+', value)
+                              if term.strip()))[:20]
+
+
+def edge_components():
+    from selenium.webdriver.edge.options import Options
+    from selenium.webdriver.edge.webdriver import WebDriver
+    return Options, WebDriver
+
+
 EXTRACT = r"""
 const clean = s => (s || '').replace(/\s+/g, ' ').trim();
 const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
@@ -150,9 +162,8 @@ class Worker:
             self.driver = None
 
     def open(self):
-        from selenium import webdriver
         from selenium.common.exceptions import WebDriverException
-        from selenium.webdriver.edge.options import Options
+        Options, WebDriver = edge_components()
 
         if self.driver:
             try:
@@ -166,7 +177,7 @@ class Worker:
         if os.getenv('EDGE_BINARY'):
             options.binary_location = os.environ['EDGE_BINARY']
         options.add_argument(f'--user-data-dir={APP_DATA / "EdgeProfile"}')
-        self.driver = webdriver.Edge(options=options)
+        self.driver = WebDriver(options=options)
         self.driver.set_page_load_timeout(25)
         self.driver.get(HOME)
         self.emit('browser_ready', message='Edge 已打开，可手动登录后开始采集')
@@ -186,7 +197,11 @@ class Worker:
     def inspect(self, url, delay, detail):
         if self.stop.is_set():
             return {'state': 'stopped'}
-        self.driver.get(url)
+        from selenium.common.exceptions import TimeoutException
+        try:
+            self.driver.get(url)
+        except TimeoutException:
+            raise TimeoutError from None
         if self.stop.wait(delay):
             return {'state': 'stopped'}
         return self.inspect_current(detail, product_id(url) if detail else None)
@@ -222,13 +237,15 @@ class Worker:
                 return self.finish(1, 'done')
             return self.finish(0, state)
 
-        from selenium.common.exceptions import TimeoutException
         url = str(command.get('product_url') or '').strip()
-        keyword = str(command.get('keyword') or '').strip()[:120]
+        current_list = command.get('current_list') is True
+        keywords = search_terms(str(command.get('keyword') or ''))
+        if current_list:
+            url, keywords = '', ['']
         if url and not product_id(url):
             raise ValueError('请输入拼多多 HTTPS 商品详情页链接（含 goods_id）；分享短链请先在浏览器打开')
-        if not url and not keyword:
-            raise ValueError('请输入关键词或商品链接')
+        if not url and not keywords:
+            raise ValueError('请输入品类/关键词或商品链接')
         pages = max(1, min(10, int(command.get('pages', 1))))
         limit = max(1, min(100, int(command.get('max_items', 50))))
         delay = max(2, min(30, float(command.get('delay', 4))))
@@ -236,30 +253,44 @@ class Worker:
         count = 0
         self.emit('started')
         if not url:
-            search = HOME + 'search_result.html?' + urlencode({'search_key': keyword})
-            visited = set()
-            for i in range(1, pages + 1):
-                self.emit('page_started', page=i, pages=pages)
-                info = self.inspect(search, delay, False)
-                if info['state'] != 'ok':
-                    return self.finish(count, info['state'])
-                visited.add(search)
-                for link in info['links']:
-                    if (pid := product_id(link)) and pid not in targets:
-                        targets[pid] = link
-                        if len(targets) >= limit:
-                            break
-                search = info['next']
-                if len(targets) >= limit or not site_url(search) or search in visited or product_id(search):
+            for keyword in keywords:
+                search = self.driver.current_url if current_list else HOME + 'search_result.html?' + urlencode({'search_key': keyword})
+                visited = set()
+                for i in range(1, pages + 1):
+                    if self.stop.is_set():
+                        break
+                    self.emit('page_started', page=i, pages=pages, keyword=keyword)
+                    try:
+                        if current_list and i == 1:
+                            info = self.inspect_current(False)
+                            if info['state'] == 'ok' and product_id(search):
+                                return self.finish(0, 'not_listing')
+                        else:
+                            info = self.inspect(search, delay, False)
+                    except TimeoutError:
+                        self.emit('warning', message='列表加载超时，已跳过')
+                        break
+                    if info['state'] != 'ok':
+                        return self.finish(count, info['state'])
+                    visited.update((search, self.driver.current_url))
+                    for link in info['links']:
+                        if (pid := product_id(link)) and pid not in targets:
+                            targets[pid] = link
+                            if len(targets) >= limit:
+                                break
+                    search = info['next']
+                    if len(targets) >= limit or not site_url(search) or search in visited or product_id(search):
+                        break
+                if self.stop.is_set() or len(targets) >= limit:
                     break
             if not targets:
-                return self.finish(0, 'no_links')
+                return self.finish(0, 'stopped' if self.stop.is_set() else 'no_links')
         for i, (pid, link) in enumerate(targets.items(), 1):
             if self.stop.is_set():
                 break
             try:
                 item = self.inspect(link, delay, True)
-            except TimeoutException:
+            except TimeoutError:
                 self.emit('warning', message=f'商品 {pid} 加载超时，已跳过')
                 continue
             state = item.pop('state')
@@ -315,6 +346,17 @@ class Worker:
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--smoke-test-edge']:
+        Options, WebDriver = edge_components()
+        options = Options()
+        options.add_argument('--headless=new')
+        with WebDriver(options=options) as driver:
+            driver.set_page_load_timeout(15)
+            driver.get('data:text/html,<title>edge-smoke-ok</title>')
+            if driver.title != 'edge-smoke-ok':
+                raise RuntimeError('Edge smoke test could not read the local page')
+        print('edge-smoke-ok')
+        sys.exit(0)
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')
