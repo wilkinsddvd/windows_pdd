@@ -1,0 +1,20 @@
+[Unit]
+Description=Pinduoduo product API
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/pdd-positive-api.env
+StateDirectory=pdd-positive-api
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/pdd-positive-api/app.py --host 172.21.0.1 --database /var/lib/pdd-positive-api/products.sqlite3
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

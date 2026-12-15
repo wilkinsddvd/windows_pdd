@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "collector-bin/pdd-collector.exe": "pdd-collector.exe"
+    },
+    "targets": [
+      "nsis"
+    ]
+  }
+}

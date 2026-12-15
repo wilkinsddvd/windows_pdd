@@ -1,0 +1,64 @@
+# 拼多多正向信息采集桌面端
+
+沿用 `windows桌面端` 的 Tauri + React 界面、Python/Selenium 后台、Edge 独立浏览器资料和 JSON 行事件。结果按商品 ID 去重并保存在当前本机应用的商品库，支持导出 Excel 可读的 UTF-8 CSV。
+
+## 使用
+
+1. 在工作台打开 Edge；如页面要求登录，手动登录。
+2. 在应用打开的 Edge 标签页中进入商品详情，回到工作台点击「读取当前页」。这一步不会刷新浏览器页面。也可以粘贴详情链接后点击「开始采集」；分享短链请先在 Edge 打开。
+3. 关键词采集是实验功能。程序从渲染后的搜索结果中读取商品链接，有明确的「下一页」链接才会翻页。未发现链接时，可回到详情页使用「读取当前页」。
+4. 在本地商品库查看结果或导出 CSV。登录或验证页会结束本轮任务，已采集数据仍会保留。
+
+字段口径和待验证事项见 [页面字段分析](docs/pinduoduo-pages.md)。
+
+## macOS 本地开发
+
+安装 Node.js 22、Rust、Xcode Command Line Tools、Python 3 和 Microsoft Edge：
+
+```bash
+npm ci
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+npm run tauri:dev
+```
+
+Edge WebDriver 由 Selenium Manager 查找或下载；在离线环境，可预先安装与 Edge 匹配的 `msedgedriver` 并置于 `PATH`。`npm run dev` 仅预览界面。
+
+## Windows 安装包
+
+安装 Node.js 22、Python 3、Rust MSVC 工具链、Visual Studio C++ Build Tools，并确保用于运行的 Windows 设备装有 Edge 和 WebView2。项目目录下用 PowerShell 运行：
+
+```powershell
+.\build-windows.ps1
+```
+
+脚本通过 PyInstaller 打包采集进程，生成的 NSIS 安装程序在 `src-tauri/target/release/bundle/nsis/`。Windows 打包配置由 Tauri 自动载入。发布 `v*` 版本标签后，GitHub Actions 会构建 Windows 安装包并附加到 GitHub Release。也可手动运行 `Windows desktop build` 工作流生成临时构建产物。安装后的采集器不另需 Python。
+
+## 验证
+
+```bash
+npm ci
+npm run build
+python3 -m unittest discover -s tests -v
+```
+
+离线测试覆盖本地进程握手、详情链接校验、模拟页面的字段提取、登录/验证页判断和取消逻辑。已检查公开搜索入口和真实商品链接的初始 HTML，并用未登录的独立 Edge 会话确认该商品链接进入登录页。当前环境没有 Rust 工具链，尚未验证登录后的真实商品字段和 Windows 安装包。
+
+## 云端 API（xuanpin.wasapi.cn）
+
+采集仍由本机 Selenium + Edge 完成。打包后的桌面端在「云端同步」页上传商品或拉取最近 100 件，令牌只保留在当前会话。API 在 Linux 上用 systemd 运行，按商品 ID 保存较新的采集记录到 SQLite。
+
+在 **本机终端** 项目目录执行（SSH 可能会提示输入服务器密码）：
+
+```sh
+sh server/deploy.sh root@211.101.247.7
+```
+
+脚本安装 `pdd-positive-api.service`，API 仅绑定服务器 Docker 私有网桥地址 `172.21.0.1:8787`，公网由现有 Nginx 网关提供 HTTPS 反向代理。脚本会检查 `/health`。如果使用普通 SSH 账号，安装需要该账号有 `sudo -n` 权限。脚本重复运行时保留 API 令牌和原数据库。
+
+桌面端默认连接 `https://xuanpin.wasapi.cn`，无需在桌面端运行 SSH 隧道。HTTP 请求会自动跳转到 HTTPS，证书由 Let’s Encrypt 自动续期。
+
+API 令牌可在服务器上从 `/etc/pdd-positive-api.env` 查看，复制 `PDD_API_TOKEN=` 后面的值。无需将令牌或服务器密码提交到仓库。
+
+服务提供 `GET /health`、`GET /v1/products?limit=100&offset=0`、`POST /v1/products`（请求体 `{"items":[...]}`）。商品接口需要 `Authorization: Bearer <令牌>`。

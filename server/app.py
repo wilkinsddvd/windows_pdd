@@ -1,0 +1,150 @@
+"""Loopback Pinduoduo product API; place behind HTTPS or an SSH tunnel."""
+import argparse
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+PRODUCTS = '/v1/products'
+MAX_BODY = 2 * 1024 * 1024
+FIELDS = {'title': 500, 'price': 120, 'sales': 120, 'rating': 120,
+          'shop': 120, 'shipping': 120, 'image_url': 2048}
+
+
+def clean_product(item):
+    if not isinstance(item, dict):
+        raise ValueError('invalid product')
+    pid = item.get('product_id')
+    if not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', pid):
+        raise ValueError('invalid product_id')
+    row = {'product_id': pid, 'product_url': f'https://mobile.yangkeduo.com/goods.html?goods_id={pid}'}
+    for key, maximum in FIELDS.items():
+        value = item.get(key, '')
+        if not isinstance(value, str) or len(value) > maximum:
+            raise ValueError(f'invalid {key}')
+        row[key] = value.strip()
+    if not row['title']:
+        raise ValueError('title is required')
+    if row['image_url']:
+        image = urlsplit(row['image_url'])
+        if image.scheme != 'https' or not image.hostname or image.username is not None:
+            raise ValueError('invalid image_url')
+    attrs = item.get('attributes', [])
+    if (not isinstance(attrs, list) or len(attrs) > 50 or
+            any(not isinstance(v, str) or len(v) > 160 for v in attrs)):
+        raise ValueError('invalid attributes')
+    row['attributes'] = attrs
+    stamp = item.get('captured_at')
+    if not isinstance(stamp, str) or len(stamp) > 64:
+        raise ValueError('invalid captured_at')
+    stamp = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    if stamp.utcoffset() is None:
+        raise ValueError('captured_at requires a timezone')
+    row['captured_at'] = stamp.astimezone(timezone.utc).isoformat(timespec='microseconds')
+    return row
+
+
+class ApiServer(ThreadingHTTPServer):
+    def __init__(self, address, database, token):
+        self.database = database
+        self.token = ('Bearer ' + token).encode('ascii')
+        with closing(self.connect()) as conn, conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('''CREATE TABLE IF NOT EXISTS products (
+                id TEXT PRIMARY KEY, captured_at TEXT NOT NULL, payload TEXT NOT NULL)''')
+        super().__init__(address, Handler)
+
+    def connect(self):
+        return sqlite3.connect(self.database, timeout=5)
+
+    def get_products(self, limit, offset):
+        with closing(self.connect()) as conn, conn:
+            total, = conn.execute('SELECT count(*) FROM products').fetchone()
+            rows = conn.execute('SELECT payload FROM products ORDER BY captured_at DESC, id LIMIT ? OFFSET ?',
+                                (limit, offset)).fetchall()
+        return {'total': total, 'items': [json.loads(payload) for payload, in rows]}
+
+    def save(self, rows):
+        with closing(self.connect()) as conn, conn:
+            conn.executemany('''INSERT INTO products(id, captured_at, payload) VALUES(?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at, payload=excluded.payload
+                WHERE excluded.captured_at > products.captured_at''',
+                [(row['product_id'], row['captured_at'], json.dumps(row, ensure_ascii=False)) for row in rows])
+            return conn.total_changes
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+    server_version = 'PddProductAPI/1'
+
+    def reply(self, status, value):
+        body = json.dumps(value, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def route(self, upload=False):
+        url = urlsplit(self.path)
+        if not upload and url.path == '/health':
+            return self.reply(200, {'status': 'ok'})
+        if url.path != PRODUCTS:
+            return self.reply(404, {'error': 'not found'})
+        auth = self.headers.get('Authorization', '').encode('utf-8')
+        if not hmac.compare_digest(auth, self.server.token):
+            return self.reply(401, {'error': 'invalid API token'})
+        try:
+            if not upload:
+                params = parse_qs(url.query, max_num_fields=4)
+                limit = int(params.get('limit', ['50'])[0])
+                offset = int(params.get('offset', ['0'])[0])
+                if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
+                    raise ValueError('invalid pagination')
+                return self.reply(200, self.server.get_products(limit, offset))
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 1 <= size <= MAX_BODY:
+                return self.reply(413, {'error': 'request body must be between 1 byte and 2 MiB'})
+            data = json.loads(self.rfile.read(size))
+            items = data.get('items') if isinstance(data, dict) else None
+            if not isinstance(items, list) or not 1 <= len(items) <= 100:
+                raise ValueError('expected 1 to 100 products')
+            rows = [clean_product(item) for item in items]
+            return self.reply(200, {'received': len(rows), 'changed': self.server.save(rows)})
+        except (ValueError, OverflowError, TimeoutError) as exc:
+            reason = str(exc) if type(exc) is ValueError else 'invalid request'
+            return self.reply(400, {'error': reason[:160]})
+        except sqlite3.Error:
+            logging.exception('database operation failed')
+            return self.reply(503, {'error': 'database temporarily unavailable'})
+
+    def do_GET(self):
+        self.route()
+
+    def do_POST(self):
+        self.route(upload=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8787)
+    parser.add_argument('--database', type=Path, default=Path('pdd-products.sqlite3'))
+    args = parser.parse_args()
+    token = os.environ.get('PDD_API_TOKEN', '')
+    if not re.fullmatch(r'[A-Za-z0-9_~-]{32,128}', token):
+        parser.error('set PDD_API_TOKEN to a 32–128 character secret (e.g. openssl rand -hex 32)')
+    with ApiServer((args.host, args.port), args.database, token) as server:
+        server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
