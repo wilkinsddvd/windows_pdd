@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 HOME = 'https://mobile.yangkeduo.com/'
+PIFA_HOME = 'https://pifa.pinduoduo.com/'
 DOMAINS = ('yangkeduo.com', 'pinduoduo.com')
 APP_DATA = (Path(os.getenv('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'PddPositive'
             if os.name == 'nt' else Path.home() / 'Library/Application Support/PddPositive')
@@ -31,9 +32,15 @@ def site_url(value):
 
 def product_id(value):
     url = site_url(value)
-    if not url or url.path not in ('/goods.html', '/goods1.html', '/goods2.html', '/goods_detail.html'):
+    if not url:
         return None
-    ids = parse_qs(url.query).get('goods_id', [])
+    if url.hostname == 'pifa.pinduoduo.com' and url.path.rstrip('/') == '/goods/detail':
+        key = 'gid'
+    elif url.path in ('/goods.html', '/goods1.html', '/goods2.html', '/goods_detail.html'):
+        key = 'goods_id'
+    else:
+        return None
+    ids = parse_qs(url.query).get(key, [])
     return ids[0] if len(ids) == 1 and re.fullmatch(r'[1-9][0-9]{0,19}', ids[0]) else None
 
 
@@ -216,7 +223,9 @@ class Worker:
                 item['image_url'] = ''
         except ValueError:
             item['image_url'] = ''
-        item.update(product_url=f'{HOME}goods.html?goods_id={pid}',
+        item.update(product_url=(f'{PIFA_HOME}goods/detail/?gid={pid}'
+                                 if urlsplit(self.driver.current_url).hostname == 'pifa.pinduoduo.com'
+                                 else f'{HOME}goods.html?goods_id={pid}'),
                     captured_at=datetime.now(timezone.utc).isoformat())
         self.emit('product_collected', current=current, total=total, title=item['title'][:90], product=item)
 

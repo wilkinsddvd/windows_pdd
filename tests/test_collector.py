@@ -13,7 +13,10 @@ from pdd_collector import EXTRACT, HOME, Worker, product_id, search_terms  # noq
 class CollectorTest(unittest.TestCase):
     def test_urls(self):
         self.assertEqual(product_id(HOME + 'goods.html?goods_id=12345&foo=bar'), '12345')
-        for url in ('https://notyangkeduo.com/goods.html?goods_id=12345',
+        self.assertEqual(product_id('https://pifa.pinduoduo.com/goods/detail/?gid=12345&sn=1'), '12345')
+        for url in ('https://pifa.pinduoduo.com/search?gid=12345',
+                    'https://pifa.pinduoduo.com/goods/detail/?gid=1&gid=2',
+                    'https://notyangkeduo.com/goods.html?goods_id=12345',
                     'https://yangkeduo.com@elsewhere.example/goods.html?goods_id=12345',
                     HOME + 'goods.html?goods_id=12&goods_id=13', HOME + 'login.html?goods_id=12345'):
             with self.subTest(url=url):
@@ -80,6 +83,14 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
         self.assertEqual(events[1][0], 'product_collected')
         self.assertEqual(events[1][1]['product']['product_id'], '12345')
         self.assertEqual(events[-1][1], {'count': 1, 'reason': 'done'})
+
+    def test_pifa_source_link_is_preserved(self):
+        worker = Worker()
+        worker.driver = SimpleNamespace(current_url='https://pifa.pinduoduo.com/goods/detail/?gid=123')
+        events = []
+        worker.emit = lambda event, **data: events.append(data)
+        worker.record({'product_id': '123', 'title': '测试', 'image_url': ''}, 1, 1)
+        self.assertEqual(events[0]['product']['product_url'], 'https://pifa.pinduoduo.com/goods/detail/?gid=123')
 
     def test_current_page_id_must_match(self):
         worker = Worker()

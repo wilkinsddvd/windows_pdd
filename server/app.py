@@ -24,7 +24,17 @@ def clean_product(item):
     pid = item.get('product_id')
     if not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', pid):
         raise ValueError('invalid product_id')
-    row = {'product_id': pid, 'product_url': f'https://mobile.yangkeduo.com/goods.html?goods_id={pid}'}
+    source = item.get('product_url', '')
+    if not isinstance(source, str) or len(source) > 2048:
+        raise ValueError('invalid product_url')
+    url = urlsplit(source)
+    is_pifa = (url.scheme == 'https' and url.hostname == 'pifa.pinduoduo.com'
+               and url.username is None and url.port in (None, 443)
+               and url.path.rstrip('/') == '/goods/detail'
+               and parse_qs(url.query).get('gid') == [pid])
+    product_url = (f'https://pifa.pinduoduo.com/goods/detail/?gid={pid}' if is_pifa
+                   else f'https://mobile.yangkeduo.com/goods.html?goods_id={pid}')
+    row = {'product_id': pid, 'product_url': product_url}
     for key, maximum in FIELDS.items():
         value = item.get(key, '')
         if not isinstance(value, str) or len(value) > maximum:
