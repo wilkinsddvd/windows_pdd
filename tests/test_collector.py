@@ -2,15 +2,45 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
 COLLECTOR = Path(__file__).resolve().parents[1] / 'src-tauri/collector/pdd_collector.py'
 sys.path.insert(0, str(COLLECTOR.parent))
 from pdd_collector import EXTRACT, HOME, Worker, product_id, search_terms  # noqa: E402
+import pdd_collector as collector  # noqa: E402
 
 
 class CollectorTest(unittest.TestCase):
+    def test_ozon_store_actions_build_official_payloads(self):
+        calls = []
+        def fake_api(client_id, api_key, path, payload):
+            calls.append((path, payload))
+            if path == '/v2/warehouse/list':
+                return {'warehouses': [{'warehouse_id': 99, 'name': '主仓', 'status': 'created'}], 'has_next': False}
+            if path == '/v3/chat/list':
+                return {'chats': [{'chat': {'chat_id': 'chat-1', 'chat_status': 'OPENED'},
+                                   'unread_count': 1}], 'total_unread_count': 1, 'has_next': False}
+            if path == '/v3/chat/history':
+                return {'messages': [{'messageId': 7, 'created_at': '2026-12-16T00:00:00Z',
+                                      'data': ['你好'], 'is_read': False,
+                                      'user': {'id': '1', 'type': 'Customer'}}]}
+            if path == '/v2/products/stocks':
+                return {'result': [{'product_id': 123, 'updated': True}]}
+            return {'result': True}
+        with mock.patch.object(collector, 'ozon_api', side_effect=fake_api):
+            self.assertEqual(collector.ozon_warehouses('6406005', 'key')[0]['warehouse_id'], 99)
+            self.assertTrue(collector.ozon_archive('6406005', 'key', ['123'], True)['success'])
+            stock = collector.ozon_update_stock('6406005', 'key',
+                                                [{'product_id': 'p', 'ozon_product_id': 123}], 99, 5)
+            self.assertEqual(stock['items'][0]['product_id'], 123)
+            messages = collector.ozon_messages('6406005', 'key')
+            self.assertEqual(messages['chats'][0]['messages'][0]['message_id'], '7')
+        self.assertIn(('/v1/product/archive', {'product_id': [123]}), calls)
+        stock_payload = next(payload for path, payload in calls if path == '/v2/products/stocks')
+        self.assertEqual(stock_payload['stocks'][0]['warehouse_id'], 99)
+
     def test_urls(self):
         self.assertEqual(product_id('https://pifa.pinduoduo.com/goods/detail/?gid=12345&sn=1'), '12345')
         for url in ('https://mobile.yangkeduo.com/goods.html?goods_id=12345',

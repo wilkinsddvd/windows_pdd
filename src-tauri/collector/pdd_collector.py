@@ -88,7 +88,7 @@ return {state:'ok', title:title.slice(0,500), price:clean(price), image_url:imag
   shipping:match(/(?:承诺)?\d+\s*(?:小时|天)(?:内)?发货|包邮|免运费/), attributes:[...new Set(attributes)].slice(0,50)};
 """
 
-def cloud_request(base, token, operation, items=None):
+def cloud_request(base, token, operation, items=None, offset=0):
     from urllib.error import HTTPError, URLError
     from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -108,17 +108,23 @@ def cloud_request(base, token, operation, items=None):
         def redirect_request(self, *args, **kwargs):
             return None
 
+    if operation not in {'upload', 'download', 'upload_pool', 'download_pool'}:
+        raise ValueError('未知云端操作')
+    if not isinstance(offset, int) or not 0 <= offset <= 1000000:
+        raise ValueError('无效的同步偏移')
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    data = json.dumps({'items': items}, ensure_ascii=False).encode('utf-8') if operation == 'upload' else None
-    endpoint = base.rstrip('/') + '/v1/products'
-    if operation == 'download':
-        endpoint += '?limit=100'
+    upload = operation in {'upload', 'upload_pool'}
+    data = json.dumps({'items': items}, ensure_ascii=False).encode('utf-8') if upload else None
+    pool_operation = operation.endswith('_pool')
+    endpoint = base.rstrip('/') + ('/v1/pool' if pool_operation else '/v1/products')
+    if not upload:
+        endpoint += f'?limit={10 if pool_operation else 100}&offset={offset}'
     req = Request(endpoint, data=data, headers={'Authorization': 'Bearer ' + token,
                                                  'Content-Type': 'application/json'})
     try:
         with opener.open(req, timeout=12) as result:
-            raw = result.read(2 * 1024 * 1024 + 1)
-            if len(raw) > 2 * 1024 * 1024:
+            raw = result.read(6 * 1024 * 1024 + 1)
+            if len(raw) > 6 * 1024 * 1024:
                 raise ValueError('API 返回的数据超过大小限制')
             return json.loads(raw)
     except HTTPError as exc:
@@ -127,6 +133,195 @@ def cloud_request(base, token, operation, items=None):
         raise ValueError(f'云端 API 返回 HTTP {code}') from None
     except (URLError, TimeoutError):
         raise ValueError('无法连接云端 API，请检查地址或 SSH 隧道') from None
+
+
+def cloud_download_all(base, token, operation):
+    items, offset = [], 0
+    while offset <= 1000000:
+        result = cloud_request(base, token, operation, offset=offset)
+        page = result.get('items')
+        total = result.get('total')
+        if not isinstance(page, list) or not isinstance(total, int) or total < 0:
+            raise ValueError('云端 API 返回了无效的分页数据')
+        items.extend(page)
+        offset += len(page)
+        if not page or offset >= total:
+            return items, total
+    raise ValueError('云端数据超过可分页范围')
+
+
+def ozon_api(client_id, api_key, path, payload):
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+    req = Request('https://api-seller.ozon.ru' + path,
+                  data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                  headers={'Client-Id': str(client_id), 'Api-Key': api_key,
+                           'Content-Type': 'application/json'})
+    try:
+        with urlopen(req, timeout=25) as response:
+            return json.loads(response.read(2 * 1024 * 1024))
+    except HTTPError as exc:
+        try:
+            detail = json.loads(exc.read(256 * 1024)).get('message', '')
+        except Exception:
+            detail = ''
+        raise ValueError(f'Ozon {path} 返回 HTTP {exc.code}' + (f'：{str(detail)[:160]}' if detail else '')) from None
+    except Exception as exc:
+        raise ValueError(f'Ozon {path} 请求失败：{str(exc)[:180]}') from None
+
+
+def ozon_import(client_id, api_key, items):
+    if not re.fullmatch(r'\d{1,20}', str(client_id)) or not api_key:
+        raise ValueError('请填写有效的 Ozon Client-Id 和 Api-Key')
+    if not 1 <= len(items) <= 100:
+        raise ValueError('每次 Ozon 导入须提交 1 至 100 件商品')
+    request_items = []
+    required = ('description_category_id', 'type_id', 'price', 'vat', 'depth', 'width', 'height', 'weight')
+    for item in items:
+        missing = [key for key in required if str(item.get(key, '')).strip() == '']
+        if not item.get('title') or not item.get('image_url'):
+            missing.append('title/image_url')
+        if not isinstance(item.get('ozon_attributes'), list) or not item['ozon_attributes']:
+            missing.append('ozon_attributes')
+        if missing:
+            raise ValueError(f"商品 {item.get('product_id', '')} 缺少 Ozon 必填信息：{', '.join(missing)}")
+        try:
+            price = float(str(item['price']).replace('₽', '').replace('руб.', '').strip())
+            dims = {key: int(item[key]) for key in ('depth', 'width', 'height', 'weight')}
+        except (ValueError, TypeError, KeyError):
+            raise ValueError(f"商品 {item.get('product_id', '')} 的价格或包装尺寸/重量无效") from None
+        if price <= 0 or any(n <= 0 for n in dims.values()):
+            raise ValueError(f"商品 {item.get('product_id', '')} 的价格和包装尺寸/重量必须大于 0")
+        row = {'offer_id': str(item.get('offer_id') or item.get('product_id') or '')[:50],
+               'name': str(item['title'])[:500], 'description': str(item.get('description') or item['title']),
+               'description_category_id': int(item['description_category_id']), 'new_description_category_id': 0,
+               'type_id': int(item['type_id']), 'attributes': item['ozon_attributes'],
+               'barcode': str(item.get('barcode') or ''), 'price': str(price),
+               'old_price': str(item.get('old_price') or price), 'currency_code': str(item.get('currency_code') or 'RUB'),
+               'vat': str(item['vat']), 'primary_image': item['image_url'], 'images': item.get('images') or [],
+               'depth': dims['depth'], 'width': dims['width'], 'height': dims['height'],
+               'dimension_unit': str(item.get('dimension_unit') or 'mm'), 'weight': dims['weight'],
+               'weight_unit': str(item.get('weight_unit') or 'g')}
+        request_items.append(row)
+    result = ozon_api(client_id, api_key, '/v3/product/import', {'items': request_items})
+    task_id = result.get('result', {}).get('task_id')
+    if not task_id:
+        raise ValueError('Ozon 响应未包含 task_id')
+    return {'task_id': task_id}
+
+
+def ozon_validate_credentials(client_id, api_key):
+    if not re.fullmatch(r'\d{1,20}', str(client_id)) or not api_key:
+        raise ValueError('请填写有效的 Ozon Client-Id 和 Api-Key')
+    result = ozon_api(client_id, api_key, '/v4/product/info/limit', {})
+    return {'valid': True, 'limits': result.get('result', {})}
+
+
+def ozon_warehouses(client_id, api_key):
+    warehouses, cursor = [], ''
+    for _ in range(10):
+        result = ozon_api(client_id, api_key, '/v2/warehouse/list',
+                          {'limit': 200, **({'cursor': cursor} if cursor else {})})
+        page = result.get('warehouses', [])
+        warehouses.extend({'warehouse_id': int(row['warehouse_id']),
+                           'name': str(row.get('name') or row['warehouse_id']),
+                           'status': str(row.get('status') or ''),
+                           'is_rfbs': bool(row.get('is_rfbs'))}
+                          for row in page if row.get('warehouse_id'))
+        cursor = result.get('cursor', '')
+        if not result.get('has_next') or not cursor or not page:
+            return warehouses
+    raise ValueError('Ozon 仓库数量超过可分页范围')
+
+
+def ozon_archive(client_id, api_key, product_ids, archive):
+    ids = []
+    for value in product_ids:
+        try:
+            product_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if product_id > 0 and product_id not in ids:
+            ids.append(product_id)
+    if not ids or len(ids) > 100:
+        raise ValueError('每次只能归档或恢复 1 至 100 件已有 Ozon product_id 的商品')
+    path = '/v1/product/archive' if archive else '/v1/product/unarchive'
+    result = ozon_api(client_id, api_key, path, {'product_id': ids})
+    return {'product_ids': ids, 'archived': archive, 'success': bool(result.get('result'))}
+
+
+def ozon_update_stock(client_id, api_key, items, warehouse_id, stock):
+    if not isinstance(warehouse_id, int) or warehouse_id <= 0:
+        raise ValueError('请选择有效的 Ozon 仓库')
+    if not isinstance(stock, int) or not 0 <= stock <= 1000000:
+        raise ValueError('库存数量必须在 0 至 1,000,000 之间')
+    stocks = []
+    for item in items:
+        if not isinstance(item.get('ozon_product_id'), int):
+            raise ValueError(f"商品 {item.get('product_id', '')} 尚未取得 Ozon product_id")
+        row = {'product_id': item['ozon_product_id'], 'stock': stock, 'warehouse_id': warehouse_id}
+        if item.get('offer_id') or item.get('product_id'):
+            row['offer_id'] = str(item.get('offer_id') or item.get('product_id'))
+        stocks.append(row)
+    if not 1 <= len(stocks) <= 100:
+        raise ValueError('每次只能更新 1 至 100 件商品的库存')
+    result = ozon_api(client_id, api_key, '/v2/products/stocks', {'stocks': stocks})
+    return {'items': result.get('result', []), 'warehouse_id': warehouse_id, 'stock': stock}
+
+
+def ozon_messages(client_id, api_key):
+    chats, cursor = [], ''
+    for _ in range(5):
+        params = {'limit': 50, **({'cursor': cursor} if cursor else {})}
+        result = ozon_api(client_id, api_key, '/v3/chat/list', params)
+        page = result.get('chats', [])
+        for entry in page:
+            info = entry.get('chat') or {}
+            chat_id = info.get('chat_id')
+            if not chat_id:
+                continue
+            history = ozon_api(client_id, api_key, '/v3/chat/history',
+                               {'chat_id': chat_id, 'direction': 'Backward', 'limit': 30})
+            messages = [{'message_id': str(row.get('message_id') or row.get('messageId') or ''),
+                         'created_at': row.get('created_at', ''),
+                         'data': [str(text) for text in row.get('data', []) if isinstance(text, str)],
+                         'is_read': bool(row.get('is_read')),
+                         'is_image': bool(row.get('is_image')),
+                         'user': {'id': str((row.get('user') or {}).get('id', '')),
+                                  'type': str((row.get('user') or {}).get('type', ''))}}
+                        for row in history.get('messages', [])]
+            chats.append({'chat_id': str(chat_id), 'status': str(info.get('chat_status') or ''),
+                          'type': str(info.get('chat_type') or ''),
+                          'unread_count': int(entry.get('unread_count') or 0), 'messages': messages})
+        cursor = result.get('cursor', '')
+        if not result.get('has_next') or not cursor or not page:
+            return {'chats': chats, 'unread': int(result.get('total_unread_count') or 0)}
+    return {'chats': chats, 'unread': int(result.get('total_unread_count') or 0)}
+
+def ozon_request(client_id, api_key, items, category_id, type_id, warehouse_id):
+    """Submit a deliberately small, reviewable import batch to Ozon Seller API."""
+    from urllib.request import Request, urlopen
+    if not re.fullmatch(r'\d{3,20}', str(client_id)) or not api_key or not items:
+        raise ValueError('请填写有效 Ozon Client-Id、Api-Key，并至少选择一件商品')
+    products = []
+    for item in items:
+        title = str(item.get('title') or '').strip()
+        if not title or not item.get('image_url'):
+            raise ValueError('商品必须有标题和主图：' + str(item.get('product_id', '')))
+        products.append({'offer_id': str(item.get('product_id') or ''), 'name': title,
+            'description': str(item.get('description') or title), 'old_price': str(item.get('price') or '0'),
+            'price': str(item.get('price') or '0'), 'vat': '0.000000',
+            'primary_image': item['image_url'], 'category_id': int(category_id),
+            'type_id': int(type_id), 'stock': {'present': 1, 'reserved': 0},
+            'warehouse_id': int(warehouse_id) if warehouse_id else 0})
+    body = json.dumps({'items': products}, ensure_ascii=False).encode('utf-8')
+    req = Request('https://api-seller.ozon.ru/v3/product/import', data=body,
+                  headers={'Client-Id': str(client_id), 'Api-Key': api_key, 'Content-Type': 'application/json'})
+    try:
+        with urlopen(req, timeout=20) as response:
+            return json.loads(response.read(1024 * 1024))
+    except Exception as exc:
+        raise ValueError('Ozon 导入请求失败：' + str(exc)[:160]) from None
 
 
 
@@ -152,7 +347,7 @@ class Worker:
                 self.stop.set()
                 if action == 'shutdown':
                     break
-            elif action in ('start_login', 'collect', 'cloud'):
+            elif action in ('start_login', 'collect', 'cloud', 'ozon_import', 'ozon_status'):
                 self.commands.put(cmd)
         self.stop.set()
         self.commands.put({'action': 'shutdown'})
@@ -383,8 +578,62 @@ class Worker:
         elif operation == 'download':
             result = cloud_request(base, token, operation)
             self.emit('cloud_downloaded', items=result['items'], total=result['total'])
+        elif operation == 'sync':
+            products = command.get('items', [])
+            pool = command.get('pool', [])
+            product_changed = 0
+            for i in range(0, len(products), 50):
+                result = cloud_request(base, token, 'upload', products[i:i + 50])
+                product_changed += result['changed']
+            pool_changed = 0
+            # Pool records can include images, so keep requests comfortably below MAX_BODY.
+            for i in range(0, len(pool), 8):
+                result = cloud_request(base, token, 'upload_pool', pool[i:i + 8])
+                pool_changed += result['changed']
+            remote_products, product_total = cloud_download_all(base, token, 'download')
+            remote_pool, pool_total = cloud_download_all(base, token, 'download_pool')
+            from datetime import datetime, timezone
+            self.emit(
+                'cloud_synced',
+                products=remote_products,
+                pool=remote_pool,
+                product_total=product_total,
+                pool_total=pool_total,
+                product_changed=product_changed,
+                pool_changed=pool_changed,
+                synced_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            )
         else:
             raise ValueError('未知云端操作')
+
+    def import_ozon(self, command):
+        result = ozon_import(command['client_id'], command['api_key'], command.get('items', []))
+        self.emit('ozon_submitted', count=len(command.get('items', [])),
+                  task_id=result['task_id'], store_id=command.get('store_id', ''))
+
+    def ozon_status(self, command):
+        result = ozon_api(command['client_id'], command['api_key'], '/v1/product/import/info', {'task_id': int(command['task_id'])})
+        self.emit('ozon_task_status', task_id=command['task_id'],
+                  store_id=command.get('store_id', ''), result=result.get('result', {}))
+
+    def ozon_command(self, cmd):
+        action, client_id, api_key = cmd['action'], cmd['client_id'], cmd['api_key']
+        store_id = cmd.get('store_id', '')
+        if action == 'ozon_validate':
+            result = ozon_validate_credentials(client_id, api_key)
+            self.emit('ozon_validated', store_id=store_id, **result)
+        elif action == 'ozon_warehouses':
+            self.emit('ozon_warehouses', store_id=store_id,
+                      warehouses=ozon_warehouses(client_id, api_key))
+        elif action == 'ozon_archive':
+            self.emit('ozon_archive_result', store_id=store_id,
+                      **ozon_archive(client_id, api_key, cmd.get('product_ids', []), bool(cmd.get('archive'))))
+        elif action == 'ozon_stock':
+            self.emit('ozon_stock_result', store_id=store_id,
+                      **ozon_update_stock(client_id, api_key, cmd.get('items', []),
+                                          cmd.get('warehouse_id'), cmd.get('stock')))
+        elif action == 'ozon_messages':
+            self.emit('ozon_messages', store_id=store_id, **ozon_messages(client_id, api_key))
 
     def run(self):
         self.emit('ready')
@@ -396,11 +645,21 @@ class Worker:
                         self.open()
                     elif cmd['action'] == 'cloud':
                         self.sync_cloud(cmd)
+                    elif cmd['action'] == 'ozon_import':
+                        self.import_ozon(cmd)
+                    elif cmd['action'] == 'ozon_status':
+                        self.ozon_status(cmd)
+                    elif cmd['action'] in ('ozon_validate', 'ozon_warehouses', 'ozon_archive',
+                                           'ozon_stock', 'ozon_messages'):
+                        self.ozon_command(cmd)
                     else:
                         self.collect(cmd)
                 except Exception as exc:
                     if cmd['action'] == 'cloud':
                         self.emit('cloud_error', message=str(exc)[:200] if isinstance(exc, ValueError) else '云端响应格式无效或同步失败，可重试')
+                    elif cmd['action'] in ('ozon_import', 'ozon_status', 'ozon_validate',
+                                           'ozon_warehouses', 'ozon_archive', 'ozon_stock', 'ozon_messages'):
+                        self.emit('ozon_error', message=str(exc)[:240] if isinstance(exc, ValueError) else 'Ozon 响应格式无效或请求失败，可重试')
                     else:
                         self.emit('error', message=(str(exc).split('Stacktrace:')[0].strip())[:350])
                 finally:

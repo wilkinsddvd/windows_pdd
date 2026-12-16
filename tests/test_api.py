@@ -80,13 +80,45 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.request('/v1/products', 'POST', data={'items': []}).code, 400)
         self.assertEqual(self.request('/v1/products?limit=101').code, 400)
 
+    def test_pool_last_write_wins_and_tombstone(self):
+        base = {'product_id': '123456789', 'deleted': False}
+        payload = {'title': 'AI 修改后的标题', 'description': '俄语详情', 'price': '1290',
+                   'ozon_status': '待上架', 'attributes': ['材质：塑料']}
+        old = {**base, 'updated_at': '2026-12-16T01:00:00Z', 'payload': payload}
+        newer = {**base, 'updated_at': '2026-12-16T02:00:00Z',
+                 'payload': {**payload, 'title': '较新的标题'}}
+        self.assertEqual(self.request('/v1/pool', 'POST', data={'items': [newer]}).code, 200)
+        self.assertEqual(self.request('/v1/pool', 'POST', data={'items': [old]}).code, 200)
+        result = json.load(self.request('/v1/pool?limit=10'))
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['items'][0]['payload']['title'], '较新的标题')
+        removed = {**base, 'updated_at': '2026-12-16T03:00:00Z', 'deleted': True}
+        self.assertEqual(self.request('/v1/pool', 'POST', data={'items': [removed]}).code, 200)
+        result = json.load(self.request('/v1/pool?limit=10'))
+        self.assertTrue(result['items'][0]['deleted'])
+        self.assertEqual(result['items'][0]['payload'], {})
+
+    def test_pool_rejects_secrets_and_invalid_records(self):
+        item = {'product_id': '123456789', 'updated_at': '2026-12-16T02:00:00Z',
+                'deleted': False, 'payload': {'title': '标题', 'api_key': 'secret'}}
+        self.assertEqual(self.request('/v1/pool', 'POST', data={'items': [item]}).code, 400)
+        item['payload'] = {'title': '标题'}
+        item['updated_at'] = '2026-12-16T02:00:00'
+        self.assertEqual(self.request('/v1/pool', 'POST', data={'items': [item]}).code, 400)
+
     def test_desktop_worker_roundtrip(self):
-        from pdd_collector import cloud_request
+        from pdd_collector import cloud_download_all, cloud_request
         token = 'a' * 64
         product = self.product()
         self.assertEqual(cloud_request(self.base, token, 'upload', [product])['changed'], 1)
         self.assertEqual(cloud_request(self.base, token, 'upload', [product])['changed'], 0)
         data = cloud_request(self.base, token, 'download')
         self.assertEqual(data['items'][0]['title'], product['title'])
+        pool = {'product_id': '123456789', 'updated_at': '2026-12-16T02:00:00Z',
+                'deleted': False, 'payload': {'title': '商品池标题'}}
+        self.assertEqual(cloud_request(self.base, token, 'upload_pool', [pool])['changed'], 1)
+        items, total = cloud_download_all(self.base, token, 'download_pool')
+        self.assertEqual(total, 1)
+        self.assertEqual(items[0]['payload']['title'], '商品池标题')
         with self.assertRaisesRegex(ValueError, '401'):
             cloud_request(self.base, 'b' * 64, 'download')

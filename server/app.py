@@ -13,9 +13,32 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 PRODUCTS = '/v1/products'
-MAX_BODY = 2 * 1024 * 1024
+POOL = '/v1/pool'
+MAX_BODY = 8 * 1024 * 1024
+MAX_POOL_ITEM = 512 * 1024
 FIELDS = {'title': 500, 'price': 120, 'sales': 120, 'rating': 120,
           'shop': 120, 'shipping': 120, 'image_url': 2048}
+POOL_FIELDS = {
+    'product_id', 'title', 'price', 'image_url', 'product_url', 'sales',
+    'rating', 'shop', 'shipping', 'attributes', 'captured_at', 'description',
+    'ozon_status', 'description_category_id', 'type_id', 'ozon_attributes',
+    'vat', 'depth', 'width', 'height', 'weight', 'dimension_unit',
+    'weight_unit', 'currency_code', 'barcode', 'offer_id',
+    'images', 'old_price', 'ozon_product_id', 'ozon_task_id',
+    'ozon_import_status', 'ozon_store_id',
+}
+
+
+def clean_timestamp(value, field='captured_at'):
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError(f'invalid {field}')
+    try:
+        stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        raise ValueError(f'invalid {field}') from None
+    if stamp.utcoffset() is None:
+        raise ValueError(f'{field} requires a timezone')
+    return stamp.astimezone(timezone.utc).isoformat(timespec='microseconds')
 
 
 def clean_product(item):
@@ -52,14 +75,56 @@ def clean_product(item):
             any(not isinstance(v, str) or len(v) > 160 for v in attrs)):
         raise ValueError('invalid attributes')
     row['attributes'] = attrs
-    stamp = item.get('captured_at')
-    if not isinstance(stamp, str) or len(stamp) > 64:
-        raise ValueError('invalid captured_at')
-    stamp = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-    if stamp.utcoffset() is None:
-        raise ValueError('captured_at requires a timezone')
-    row['captured_at'] = stamp.astimezone(timezone.utc).isoformat(timespec='microseconds')
+    row['captured_at'] = clean_timestamp(item.get('captured_at'))
     return row
+
+
+def clean_pool_item(item):
+    if not isinstance(item, dict):
+        raise ValueError('invalid pool item')
+    pid = item.get('product_id')
+    if not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', pid):
+        raise ValueError('invalid product_id')
+    updated_at = clean_timestamp(item.get('updated_at'), 'updated_at')
+    deleted = item.get('deleted', False)
+    if not isinstance(deleted, bool):
+        raise ValueError('invalid deleted flag')
+    if deleted:
+        return {'product_id': pid, 'updated_at': updated_at,
+                'deleted': True, 'payload': {}}
+    supplied = item.get('payload')
+    if not isinstance(supplied, dict):
+        raise ValueError('invalid pool payload')
+    if any(key not in POOL_FIELDS for key in supplied):
+        raise ValueError('pool payload contains an unsupported field')
+    payload = dict(supplied)
+    payload['product_id'] = pid
+    title = payload.get('title')
+    if not isinstance(title, str) or not title.strip() or len(title) > 500:
+        raise ValueError('invalid pool title')
+    for key in ('description', 'price', 'vat', 'barcode', 'offer_id',
+                'dimension_unit', 'weight_unit', 'currency_code'):
+        if key in payload and (not isinstance(payload[key], str) or len(payload[key]) > 20000):
+            raise ValueError(f'invalid pool {key}')
+    image = payload.get('image_url', '')
+    if (not isinstance(image, str) or len(image.encode('utf-8')) > MAX_POOL_ITEM or
+            (image and not (image.startswith('https://') or image.startswith('data:image/')))):
+        raise ValueError('invalid pool image_url')
+    attrs = payload.get('attributes', [])
+    if (not isinstance(attrs, list) or len(attrs) > 50 or
+            any(not isinstance(value, str) or len(value) > 160 for value in attrs)):
+        raise ValueError('invalid pool attributes')
+    ozon_attrs = payload.get('ozon_attributes', [])
+    if not isinstance(ozon_attrs, list) or len(ozon_attrs) > 100:
+        raise ValueError('invalid ozon_attributes')
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError):
+        raise ValueError('invalid pool payload') from None
+    if len(encoded) > MAX_POOL_ITEM:
+        raise ValueError('pool item is too large')
+    return {'product_id': pid, 'updated_at': updated_at,
+            'deleted': False, 'payload': payload}
 
 
 class ApiServer(ThreadingHTTPServer):
@@ -70,6 +135,9 @@ class ApiServer(ThreadingHTTPServer):
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('''CREATE TABLE IF NOT EXISTS products (
                 id TEXT PRIMARY KEY, captured_at TEXT NOT NULL, payload TEXT NOT NULL)''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS pool (
+                id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL,
+                payload TEXT NOT NULL)''')
         super().__init__(address, Handler)
 
     def connect(self):
@@ -90,6 +158,30 @@ class ApiServer(ThreadingHTTPServer):
                 [(row['product_id'], row['captured_at'], json.dumps(row, ensure_ascii=False)) for row in rows])
             return conn.total_changes
 
+    def get_pool(self, limit, offset):
+        with closing(self.connect()) as conn, conn:
+            total, = conn.execute('SELECT count(*) FROM pool').fetchone()
+            rows = conn.execute(
+                'SELECT id, updated_at, deleted, payload FROM pool '
+                'ORDER BY updated_at DESC, id LIMIT ? OFFSET ?', (limit, offset)).fetchall()
+        return {'total': total, 'items': [
+            {'product_id': pid, 'updated_at': updated_at, 'deleted': bool(deleted),
+             'payload': {} if deleted else json.loads(payload)}
+            for pid, updated_at, deleted, payload in rows
+        ]}
+
+    def save_pool(self, rows):
+        with closing(self.connect()) as conn, conn:
+            before = conn.total_changes
+            conn.executemany(
+                '''INSERT INTO pool(id, updated_at, deleted, payload) VALUES(?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    updated_at=excluded.updated_at, deleted=excluded.deleted, payload=excluded.payload
+                WHERE excluded.updated_at > pool.updated_at''',
+                [(row['product_id'], row['updated_at'], int(row['deleted']),
+                  json.dumps(row['payload'], ensure_ascii=False)) for row in rows])
+            return conn.total_changes - before
+
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
@@ -108,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if not upload and url.path == '/health':
             return self.reply(200, {'status': 'ok'})
-        if url.path != PRODUCTS:
+        if url.path not in (PRODUCTS, POOL):
             return self.reply(404, {'error': 'not found'})
         auth = self.headers.get('Authorization', '').encode('utf-8')
         if not hmac.compare_digest(auth, self.server.token):
@@ -120,14 +212,19 @@ class Handler(BaseHTTPRequestHandler):
                 offset = int(params.get('offset', ['0'])[0])
                 if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
                     raise ValueError('invalid pagination')
-                return self.reply(200, self.server.get_products(limit, offset))
+                getter = self.server.get_pool if url.path == POOL else self.server.get_products
+                return self.reply(200, getter(limit, offset))
             size = int(self.headers.get('Content-Length', '0'))
             if not 1 <= size <= MAX_BODY:
-                return self.reply(413, {'error': 'request body must be between 1 byte and 2 MiB'})
+                return self.reply(413, {'error': 'request body must be between 1 byte and 8 MiB'})
             data = json.loads(self.rfile.read(size))
             items = data.get('items') if isinstance(data, dict) else None
             if not isinstance(items, list) or not 1 <= len(items) <= 100:
                 raise ValueError('expected 1 to 100 products')
+            if url.path == POOL:
+                rows = [clean_pool_item(item) for item in items]
+                return self.reply(200, {'received': len(rows),
+                                        'changed': self.server.save_pool(rows)})
             rows = [clean_product(item) for item in items]
             return self.reply(200, {'received': len(rows), 'changed': self.server.save(rows)})
         except (ValueError, OverflowError, TimeoutError) as exc:

@@ -75,10 +75,73 @@ fn start_collector(
 
 #[tauri::command]
 fn sync_cloud(app: AppHandle, state: State<Collector>, operation: String,
-    base: String, token: String, items: Vec<Value>,
+    base: String, token: String, items: Vec<Value>, pool: Vec<Value>,
 ) -> Result<(), String> {
     send(app, state, json!({"action": "cloud", "operation": operation,
-        "base": base, "token": token, "items": items}))
+        "base": base, "token": token, "items": items, "pool": pool}))
+}
+
+#[tauri::command]
+fn import_ozon(app: AppHandle, state: State<Collector>, client_id: String, api_key: String,
+    items: Vec<Value>, store_id: String,
+) -> Result<(), String> {
+    send(app, state, json!({"action":"ozon_import", "client_id": client_id, "api_key": api_key,
+        "items": items, "store_id": store_id}))
+}
+
+#[tauri::command]
+fn ozon_import_status(app: AppHandle, state: State<Collector>, client_id: String, api_key: String,
+    task_id: String, store_id: String,
+) -> Result<(), String> {
+    send(app, state, json!({"action":"ozon_status", "client_id":client_id, "api_key":api_key,
+        "task_id":task_id, "store_id":store_id}))
+}
+
+#[tauri::command]
+fn ozon_command(app: AppHandle, state: State<Collector>, action: String, store_id: String,
+    client_id: String, api_key: String, data: Value,
+) -> Result<(), String> {
+    let mut command = json!({"action": action, "store_id": store_id,
+        "client_id": client_id, "api_key": api_key});
+    if let (Some(target), Some(extra)) = (command.as_object_mut(), data.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    send(app, state, command)
+}
+
+fn secret_entry(store_id: &str) -> Result<keyring::Entry, String> {
+    if store_id.len() < 8 || store_id.len() > 80
+        || !store_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("无效的店铺标识".into());
+    }
+    keyring::Entry::new("cn.local.pdd-positive.ozon", store_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_ozon_key(store_id: String, api_key: String) -> Result<(), String> {
+    if api_key.trim().is_empty() {
+        return Err("Api-Key 不能为空".into());
+    }
+    secret_entry(&store_id)?.set_password(api_key.trim()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_ozon_key(store_id: String) -> Result<Option<String>, String> {
+    match secret_entry(&store_id)?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn delete_ozon_key(store_id: String) -> Result<(), String> {
+    match secret_entry(&store_id)?.delete_password() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -93,7 +156,8 @@ fn stop_collector(state: State<Collector>) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .manage(Collector::default())
-        .invoke_handler(tauri::generate_handler![start_login, start_collector, stop_collector, sync_cloud])
+        .invoke_handler(tauri::generate_handler![start_login, start_collector, stop_collector, sync_cloud,
+            import_ozon, ozon_import_status, ozon_command, save_ozon_key, load_ozon_key, delete_ozon_key])
         .run(tauri::generate_context!())
         .expect("tauri runtime error");
 }
