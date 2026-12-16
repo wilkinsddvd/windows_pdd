@@ -323,14 +323,14 @@ function App() {
                   <span>或直接输入商品链接</span>
                 </div>
                 <label className="field-title" htmlFor="product-url">
-                  拼多多商品详情页
+                  拼多多批发商品详情页
                 </label>
                 <input
                   id="product-url"
                   disabled={busy}
                   value={link}
                   onChange={(e) => L(e.target.value)}
-                  placeholder="https://mobile.yangkeduo.com/..."
+                  placeholder="https://pifa.pinduoduo.com/goods/detail/?gid=..."
                 />
                 <div className="settings">
                   <label>
@@ -411,7 +411,7 @@ function App() {
                   </button>
                 </div>
                 <small className="hint">
-                  可输入多个品类名称按搜索词批量采集，或在采集窗口打开拼多多品类页后点「采集当前品类列表」。商品详情链接优先于搜索词。
+                  仅采集拼多多批发站。可输入多个品类名称，在批发站搜索后逐件读取；也可在采集窗口打开批发站列表页后点「采集当前品类列表」。商品详情链接优先于搜索词。
                 </small>
               </section>
               <section className="panel info-panel">
@@ -475,12 +475,12 @@ function App() {
           <section className="panel help">
             <h2>使用流程</h2>
             <ol>
-              <li>打开 Edge 并登录拼多多。</li>
+              <li>打开 Edge 并登录拼多多批发站。</li>
               <li>
                 在应用打开的 Edge
-                中进入商品详情页，点击「读取当前页」；也可粘贴详情链接或输入关键词。
+                中进入 pifa.pinduoduo.com 商品详情页，点击「读取当前页」；也可粘贴详情链接或输入关键词。
               </li>
-              <li>搜索模式会从结果页寻找可见商品链接，再依次读取详情。</li>
+              <li>搜索模式通过批发站的搜索框提交关键词，从结果页寻找可见商品链接，再依次读取详情。</li>
               <li>也可在同一个 Edge 标签页内打开品类列表，再点「采集当前品类列表」。</li>
               <li>在结果区查看记录并导出 CSV。</li>
             </ol>

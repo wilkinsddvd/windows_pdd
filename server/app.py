@@ -32,8 +32,9 @@ def clean_product(item):
                and url.username is None and url.port in (None, 443)
                and url.path.rstrip('/') == '/goods/detail'
                and parse_qs(url.query).get('gid') == [pid])
-    product_url = (f'https://pifa.pinduoduo.com/goods/detail/?gid={pid}' if is_pifa
-                   else f'https://mobile.yangkeduo.com/goods.html?goods_id={pid}')
+    if not is_pifa:
+        raise ValueError('only pifa.pinduoduo.com product links are supported')
+    product_url = f'https://pifa.pinduoduo.com/goods/detail/?gid={pid}'
     row = {'product_id': pid, 'product_url': product_url}
     for key, maximum in FIELDS.items():
         value = item.get(key, '')

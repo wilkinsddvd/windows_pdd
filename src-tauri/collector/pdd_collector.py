@@ -9,11 +9,10 @@ import re
 import sys
 import threading
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-HOME = 'https://mobile.yangkeduo.com/'
 PIFA_HOME = 'https://pifa.pinduoduo.com/'
-DOMAINS = ('yangkeduo.com', 'pinduoduo.com')
+HOME = PIFA_HOME
 APP_DATA = (Path(os.getenv('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'PddPositive'
             if os.name == 'nt' else Path.home() / 'Library/Application Support/PddPositive')
 
@@ -23,7 +22,7 @@ def site_url(value):
         url = urlsplit(value)
         host = url.hostname or ''
         if (url.scheme == 'https' and url.port in (None, 443) and url.username is None
-                and any(host == d or host.endswith('.' + d) for d in DOMAINS)):
+                and host == 'pifa.pinduoduo.com'):
             return url
     except ValueError:
         pass
@@ -34,13 +33,9 @@ def product_id(value):
     url = site_url(value)
     if not url:
         return None
-    if url.hostname == 'pifa.pinduoduo.com' and url.path.rstrip('/') == '/goods/detail':
-        key = 'gid'
-    elif url.path in ('/goods.html', '/goods1.html', '/goods2.html', '/goods_detail.html'):
-        key = 'goods_id'
-    else:
+    if url.path.rstrip('/') != '/goods/detail':
         return None
-    ids = parse_qs(url.query).get(key, [])
+    ids = parse_qs(url.query).get('gid', [])
     return ids[0] if len(ids) == 1 and re.fullmatch(r'[1-9][0-9]{0,19}', ids[0]) else None
 
 
@@ -73,7 +68,9 @@ if (/商品(?:已下架|不存在)|该商品已失效/.test(head)) return {state
 if (!arguments[0]) {
   const links = select('a[href]');
   const next = links.find(a => a.rel === 'next' || /^(下一页|下页)$/.test(clean(a.innerText)));
-  return {state:'ok', links:[...new Set(links.map(a => a.href))].slice(0,500), next:next?.href || ''};
+  const nextButton = select('button,[role="button"]').find(b => /^(下一页|下页)$/.test(clean(b.innerText)));
+  return {state:'ok', links:[...new Set(links.map(a => a.href))].slice(0,500),
+    next:next?.href || '', next_click:!next && !!nextButton};
 }
 const genericTitle = /^(?:(?:欢迎使用)?拼多多(?:商城)?|商品详情|正在加载[.…]*)$/;
 const titles = [first('[class*="goods-name" i],[class*="goods-title" i],[class*="goodsName" i],h1'), meta('og:title')];
@@ -81,14 +78,14 @@ const title = titles.find(t => t && !genericTitle.test(t));
 if (!title) return {state:'empty'};
 const lead = lines.slice(0, Math.min(45, lines.findIndex(x=>/^(店铺推荐|猜你喜欢|为你推荐)$/.test(x)) < 0 ? 45 : lines.findIndex(x=>/^(店铺推荐|猜你喜欢|为你推荐)$/.test(x)))).join(' ');
 const match = (rx, text = lead) => (text.match(rx) || [''])[0];
-const price = match(/(?:¥|￥)\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/, first('[class*="goods-price" i],[class*="group-price" i],[class*="price" i]')) || match(/[¥￥]\s*\d+(?:\.\d{1,2})?\s*起?/);
+const price = match(/(?:¥|￥)\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/, first('[class*="goodsPrice" i],[class*="goods-price" i],[class*="wholesale" i],[class*="wholesale-price" i]')) || match(/(?:批发价|参考价|价格)\s*[:：]?\s*[¥￥]\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/);
 const image = select('[class*="gallery" i] img,[class*="carousel" i] img,[class*="goods-image" i] img').map(i=>i.currentSrc || i.src).find(Boolean) || meta('og:image');
 const attributes = select('[class*="goods-attr" i] tr,[class*="goods-attr" i] [class*="item" i],[class*="goods-property" i] [class*="item" i]').map(e=>clean(e.innerText)).filter(t=>t && t.length <= 160);
 return {state:'ok', title:title.slice(0,500), price:clean(price), image_url:image,
-  sales:match(/(?:已拼|已售|销量[:：]?)\s*[\d.,]+\s*[万千]?[+＋]?\s*(?:件|人|笔)?/),
-  rating:match(/(?:商品评价|累计评价|评价)\s*[（(:：]?\s*[\d.,]+\s*[万千]?[+＋]?[）)]?|好评率\s*\d+(?:\.\d+)?%/),
+  sales:match(/(?:已售|销量[:：]?|成交)\s*[\d.,]+\s*[万千]?[+＋]?\s*(?:件|单|笔)?/),
+  rating:match(/好评率\s*\d+(?:\.\d+)?%/),
   shop:first('[class*="mall-name" i],[class*="shop-name" i],[class*="mallName" i]').slice(0,120),
-  shipping:match(/\d+\s*(?:小时|天)(?:内)?发货|包邮|免运费/), attributes:[...new Set(attributes)].slice(0,50)};
+  shipping:match(/(?:承诺)?\d+\s*(?:小时|天)(?:内)?发货|包邮|免运费/), attributes:[...new Set(attributes)].slice(0,50)};
 """
 
 def cloud_request(base, token, operation, items=None):
@@ -213,6 +210,55 @@ class Worker:
             return {'state': 'stopped'}
         return self.inspect_current(detail, product_id(url) if detail else None)
 
+    def search(self, keyword, delay):
+        """Enter a keyword in the wholesale site's own visible search control."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.common.keys import Keys
+        import time
+        try:
+            self.driver.get(PIFA_HOME)
+        except TimeoutException:
+            raise TimeoutError from None
+        info = self.inspect_current(False)
+        if info['state'] != 'ok':
+            return info
+        deadline = time.monotonic() + 8
+        while True:
+            fields = self.driver.find_elements(
+                By.CSS_SELECTOR,
+                'input[type="search"],input[placeholder*="搜索"],input[placeholder*="商品"],'
+                'input:not([type]):not([placeholder]),input[type="text"]')
+            if fields or time.monotonic() >= deadline or self.stop.is_set():
+                break
+            time.sleep(0.25)
+        field = next((e for e in fields if e.is_displayed() and e.is_enabled()), None)
+        if field is None:
+            raise ValueError('未找到拼多多批发搜索框，请在 Edge 中打开批发站并确认页面已加载')
+        field.clear()
+        field.send_keys(keyword)
+        buttons = self.driver.find_elements(
+            By.XPATH, '//button[normalize-space(.)="搜索"] | //*[@role="button" and normalize-space(.)="搜索"]')
+        button = next((e for e in buttons if e.is_displayed() and e.is_enabled()), None)
+        if button is not None:
+            button.click()
+        else:
+            field.send_keys(Keys.ENTER)
+        if self.stop.wait(delay):
+            return {'state': 'stopped'}
+        return self.inspect_current(False)
+
+    def next_page(self):
+        """Click a visible pagination button while keeping all navigation on the site."""
+        return bool(self.driver.execute_script(r"""
+            const text = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
+            const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+            const next = [...document.querySelectorAll('button,[role="button"]')]
+              .filter(visible).find(el => /^(下一页|下页)$/.test(text(el)) && !el.disabled);
+            if (next) next.click();
+            return !!next;
+        """))
+
     def record(self, item, current, total):
         from datetime import datetime, timezone
 
@@ -223,9 +269,7 @@ class Worker:
                 item['image_url'] = ''
         except ValueError:
             item['image_url'] = ''
-        item.update(product_url=(f'{PIFA_HOME}goods/detail/?gid={pid}'
-                                 if urlsplit(self.driver.current_url).hostname == 'pifa.pinduoduo.com'
-                                 else f'{HOME}goods.html?goods_id={pid}'),
+        item.update(product_url=f'{PIFA_HOME}goods/detail/?gid={pid}',
                     captured_at=datetime.now(timezone.utc).isoformat())
         self.emit('product_collected', current=current, total=total, title=item['title'][:90], product=item)
 
@@ -252,7 +296,7 @@ class Worker:
         if current_list:
             url, keywords = '', ['']
         if url and not product_id(url):
-            raise ValueError('请输入拼多多 HTTPS 商品详情页链接（含 goods_id）；分享短链请先在浏览器打开')
+            raise ValueError('请输入拼多多批发 HTTPS 商品详情页链接（pifa.pinduoduo.com/goods/detail/?gid=…）；其他站点链接不受支持')
         if not url and not keywords:
             raise ValueError('请输入品类/关键词或商品链接')
         pages = max(1, min(10, int(command.get('pages', 1))))
@@ -263,7 +307,6 @@ class Worker:
         self.emit('started')
         if not url:
             for keyword in keywords:
-                search = self.driver.current_url if current_list else HOME + 'search_result.html?' + urlencode({'search_key': keyword})
                 visited = set()
                 for i in range(1, pages + 1):
                     if self.stop.is_set():
@@ -272,23 +315,35 @@ class Worker:
                     try:
                         if current_list and i == 1:
                             info = self.inspect_current(False)
-                            if info['state'] == 'ok' and product_id(search):
+                            if info['state'] == 'ok' and product_id(self.driver.current_url):
                                 return self.finish(0, 'not_listing')
+                        elif i == 1 and not current_list:
+                            info = self.search(keyword, delay)
+                        elif i > 1 and next_click:
+                            if not self.next_page():
+                                break
+                            if self.stop.wait(delay):
+                                return self.finish(count, 'stopped')
+                            info = self.inspect_current(False)
                         else:
-                            info = self.inspect(search, delay, False)
+                            info = self.inspect(next_url, delay, False)
                     except TimeoutError:
                         self.emit('warning', message='列表加载超时，已跳过')
                         break
                     if info['state'] != 'ok':
                         return self.finish(count, info['state'])
-                    visited.update((search, self.driver.current_url))
+                    visited.add(self.driver.current_url)
                     for link in info['links']:
                         if (pid := product_id(link)) and pid not in targets:
                             targets[pid] = link
                             if len(targets) >= limit:
                                 break
-                    search = info['next']
-                    if len(targets) >= limit or not site_url(search) or search in visited or product_id(search):
+                    next_click = info.get('next_click', False)
+                    next_url = info.get('next', '')
+                    if len(targets) >= limit or not (
+                            next_click or (site_url(next_url) and not product_id(next_url))):
+                        break
+                    if next_url in visited:
                         break
                 if self.stop.is_set() or len(targets) >= limit:
                     break

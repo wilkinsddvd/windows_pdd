@@ -12,13 +12,14 @@ from pdd_collector import EXTRACT, HOME, Worker, product_id, search_terms  # noq
 
 class CollectorTest(unittest.TestCase):
     def test_urls(self):
-        self.assertEqual(product_id(HOME + 'goods.html?goods_id=12345&foo=bar'), '12345')
         self.assertEqual(product_id('https://pifa.pinduoduo.com/goods/detail/?gid=12345&sn=1'), '12345')
-        for url in ('https://pifa.pinduoduo.com/search?gid=12345',
+        for url in ('https://mobile.yangkeduo.com/goods.html?goods_id=12345',
+                    'https://mobile.pinduoduo.com/goods.html?goods_id=12345',
+                    'https://pifa.pinduoduo.com.evil.example/goods/detail/?gid=12345',
+                    'http://pifa.pinduoduo.com/goods/detail/?gid=12345',
+                    'https://pifa.pinduoduo.com/search?gid=12345',
                     'https://pifa.pinduoduo.com/goods/detail/?gid=1&gid=2',
-                    'https://notyangkeduo.com/goods.html?goods_id=12345',
-                    'https://yangkeduo.com@elsewhere.example/goods.html?goods_id=12345',
-                    HOME + 'goods.html?goods_id=12&goods_id=13', HOME + 'login.html?goods_id=12345'):
+                    'https://pifa.pinduoduo.com/login.html?gid=12345'):
             with self.subTest(url=url):
                 self.assertIsNone(product_id(url))
 
@@ -37,9 +38,9 @@ class CollectorTest(unittest.TestCase):
 const extract = new Function(JSON.parse(require('fs').readFileSync(0,'utf8')));
 const element = innerText => ({innerText, getClientRects:()=>[{}]});
 global.getComputedStyle = () => ({visibility:'visible'});
-global.location = {pathname:'/goods.html'};
+global.location = {pathname:'/goods/detail/'};
 global.document = {
-  title:'拼多多', body:{innerText:'收纳盒\\n拼单价 ￥12.90 起\\n已拼 1.2万+件\\n商品评价（328）\\n包邮'},
+  title:'拼多多批发', body:{innerText:'收纳盒\\n批发价 ￥12.90 起\\n已售 1.2万+件\\n好评率 98%\\n包邮'},
   querySelector: () => null,
   querySelectorAll: s => s.includes('goods-name') ? [element('透明收纳盒')] :
     s.includes('mall-name') ? [element('收纳旗舰店')] :
@@ -50,7 +51,7 @@ document.body.innerText = '请拖动滑块';
 const blocked = extract(true);
 location.pathname = '/login.html'; document.body.innerText = '微信扫码登录';
 const login = extract(false);
-location.pathname = '/goods.html'; document.body.innerText = '手机登录\\n扫码登录\\n发送验证码';
+location.pathname = '/goods/detail/'; document.body.innerText = '手机登录\\n扫码登录\\n发送验证码';
 const observedLogin = extract(true);
 document.body.innerText = '';
 document.querySelectorAll = () => [];
@@ -61,9 +62,9 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
                               capture_output=True, check=True, timeout=10)
         row, blocker, login, observed_login, shell = json.loads(proc.stdout)
         self.assertEqual(row['title'], '透明收纳盒')
-        self.assertEqual(row['price'], '￥12.90 起')
-        self.assertEqual(row['sales'], '已拼 1.2万+件')
-        self.assertEqual(row['rating'], '商品评价（328）')
+        self.assertEqual(row['price'], '批发价 ￥12.90 起')
+        self.assertEqual(row['sales'], '已售 1.2万+件')
+        self.assertEqual(row['rating'], '好评率 98%')
         self.assertEqual(row['shop'], '收纳旗舰店')
         self.assertEqual(row['shipping'], '包邮')
         self.assertEqual(row['attributes'], ['材质：塑料'])
@@ -75,7 +76,7 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
     def test_current_product_without_navigation(self):
         worker = Worker()
         worker.driver = SimpleNamespace(
-            current_url=HOME + 'goods.html?goods_id=12345',
+            current_url=HOME + 'goods/detail/?gid=12345',
             execute_script=lambda *args: {'state': 'ok', 'title': '收纳盒', 'image_url': ''})
         events = []
         worker.emit = lambda event, **data: events.append((event, data))
@@ -95,7 +96,7 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
     def test_current_page_id_must_match(self):
         worker = Worker()
         worker.driver = SimpleNamespace(
-            current_url=HOME + 'goods.html?goods_id=56789',
+            current_url=HOME + 'goods/detail/?gid=56789',
             execute_script=lambda *args: {'state': 'ok'})
         self.assertEqual(worker.inspect_current(True, '12345'), {'state': 'unexpected'})
         worker.driver.current_url = HOME
@@ -112,8 +113,8 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
 
     def test_current_category_list_follows_next_page_and_deduplicates(self):
         worker = Worker()
-        first, second = HOME + 'category.html', HOME + 'category.html?page=2'
-        item1, item2 = (HOME + 'goods.html?goods_id=' + pid for pid in ('123', '456'))
+        first, second = HOME + 'best/goods', HOME + 'best/goods?page=2'
+        item1, item2 = (HOME + 'goods/detail/?gid=' + pid for pid in ('123', '456'))
         worker.driver = SimpleNamespace(current_url=first)
         visited, events = [], []
         worker.emit = lambda event, **data: events.append((event, data))
