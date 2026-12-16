@@ -11,8 +11,9 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-PIFA_HOME = 'https://pifa.pinduoduo.com/'
-HOME = PIFA_HOME
+HOME = 'https://mobile.yangkeduo.com/'
+PRODUCT_HOSTS = ('mobile.yangkeduo.com', 'mobile.pinduoduo.com')
+PRODUCT_PATHS = ('/goods.html', '/goods1.html', '/goods2.html', '/goods_detail.html')
 APP_DATA = (Path(os.getenv('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'PddPositive'
             if os.name == 'nt' else Path.home() / 'Library/Application Support/PddPositive')
 
@@ -22,7 +23,7 @@ def site_url(value):
         url = urlsplit(value)
         host = url.hostname or ''
         if (url.scheme == 'https' and url.port in (None, 443) and url.username is None
-                and host == 'pifa.pinduoduo.com'):
+                and host in PRODUCT_HOSTS):
             return url
     except ValueError:
         pass
@@ -30,12 +31,16 @@ def site_url(value):
 
 
 def product_id(value):
-    url = site_url(value)
+    try:
+        url = urlsplit(value)
+    except (TypeError, ValueError):
+        return None
     if not url:
         return None
-    if url.path.rstrip('/') != '/goods/detail':
+    if (url.scheme != 'https' or url.port not in (None, 443) or url.username is not None
+            or url.hostname not in PRODUCT_HOSTS or url.path not in PRODUCT_PATHS):
         return None
-    ids = parse_qs(url.query).get('gid', [])
+    ids = parse_qs(url.query).get('goods_id', [])
     return ids[0] if len(ids) == 1 and re.fullmatch(r'[1-9][0-9]{0,19}', ids[0]) else None
 
 
@@ -78,12 +83,12 @@ const title = titles.find(t => t && !genericTitle.test(t));
 if (!title) return {state:'empty'};
 const lead = lines.slice(0, Math.min(45, lines.findIndex(x=>/^(店铺推荐|猜你喜欢|为你推荐)$/.test(x)) < 0 ? 45 : lines.findIndex(x=>/^(店铺推荐|猜你喜欢|为你推荐)$/.test(x)))).join(' ');
 const match = (rx, text = lead) => (text.match(rx) || [''])[0];
-const price = match(/(?:¥|￥)\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/, first('[class*="goodsPrice" i],[class*="goods-price" i],[class*="wholesale" i],[class*="wholesale-price" i]')) || match(/(?:批发价|参考价|价格)\s*[:：]?\s*[¥￥]\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/);
+const price = match(/(?:¥|￥)\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/, first('[class*="goodsPrice" i],[class*="goods-price" i],[class*="group-price" i],[class*="price" i]')) || match(/[¥￥]\s*\d+(?:\.\d{1,2})?\s*起?/);
 const image = select('[class*="gallery" i] img,[class*="carousel" i] img,[class*="goods-image" i] img').map(i=>i.currentSrc || i.src).find(Boolean) || meta('og:image');
 const attributes = select('[class*="goods-attr" i] tr,[class*="goods-attr" i] [class*="item" i],[class*="goods-property" i] [class*="item" i]').map(e=>clean(e.innerText)).filter(t=>t && t.length <= 160);
 return {state:'ok', title:title.slice(0,500), price:clean(price), image_url:image,
-  sales:match(/(?:已售|销量[:：]?|成交)\s*[\d.,]+\s*[万千]?[+＋]?\s*(?:件|单|笔)?/),
-  rating:match(/好评率\s*\d+(?:\.\d+)?%/),
+  sales:match(/(?:已拼|已售|销量[:：]?)\s*[\d.,]+\s*[万千]?[+＋]?\s*(?:件|人|笔)?/),
+  rating:match(/(?:商品评价|累计评价|评价)\s*[（(:：]?\s*[\d.,]+\s*[万千]?[+＋]?[）)]?|好评率\s*\d+(?:\.\d+)?%/),
   shop:first('[class*="mall-name" i],[class*="shop-name" i],[class*="mallName" i]').slice(0,120),
   shipping:match(/(?:承诺)?\d+\s*(?:小时|天)(?:内)?发货|包邮|免运费/), attributes:[...new Set(attributes)].slice(0,50)};
 """
@@ -418,13 +423,13 @@ class Worker:
         return self.inspect_current(detail, product_id(url) if detail else None)
 
     def search(self, keyword, delay):
-        """Enter a keyword in the wholesale site's own visible search control."""
+        """Enter a keyword in the mobile site's own visible search control."""
         from selenium.common.exceptions import TimeoutException
         from selenium.webdriver.common.by import By
         from selenium.webdriver.common.keys import Keys
         import time
         try:
-            self.driver.get(PIFA_HOME)
+            self.driver.get(HOME)
         except TimeoutException:
             raise TimeoutError from None
         info = self.inspect_current(False)
@@ -441,7 +446,7 @@ class Worker:
             time.sleep(0.25)
         field = next((e for e in fields if e.is_displayed() and e.is_enabled()), None)
         if field is None:
-            raise ValueError('未找到拼多多批发搜索框，请在 Edge 中打开批发站并确认页面已加载')
+            raise ValueError('未找到拼多多搜索框，请在 Edge 中打开移动站并确认页面已加载')
         field.clear()
         field.send_keys(keyword)
         buttons = self.driver.find_elements(
@@ -476,7 +481,7 @@ class Worker:
                 item['image_url'] = ''
         except ValueError:
             item['image_url'] = ''
-        item.update(product_url=f'{PIFA_HOME}goods/detail/?gid={pid}',
+        item.update(product_url=f'{HOME}goods.html?goods_id={pid}',
                     captured_at=datetime.now(timezone.utc).isoformat())
         self.emit('product_collected', current=current, total=total, title=item['title'][:90], product=item)
 
@@ -503,7 +508,7 @@ class Worker:
         if current_list:
             url, keywords = '', ['']
         if url and not product_id(url):
-            raise ValueError('请输入拼多多批发 HTTPS 商品详情页链接（pifa.pinduoduo.com/goods/detail/?gid=…）；其他站点链接不受支持')
+            raise ValueError('请输入拼多多移动站 HTTPS 商品详情页链接（mobile.yangkeduo.com/goods.html?goods_id=…）；其他站点链接不受支持')
         if not url and not keywords:
             raise ValueError('请输入品类/关键词或商品链接')
         pages = max(1, min(10, int(command.get('pages', 1))))

@@ -711,14 +711,14 @@ function App() {
                   <span>或直接输入商品链接</span>
                 </div>
                 <label className="field-title" htmlFor="product-url">
-                  拼多多批发商品详情页
+                  拼多多商品详情页
                 </label>
                 <input
                   id="product-url"
                   disabled={busy}
                   value={link}
                   onChange={(e) => L(e.target.value)}
-                  placeholder="https://pifa.pinduoduo.com/goods/detail/?gid=..."
+                  placeholder="https://mobile.yangkeduo.com/goods.html?goods_id=..."
                 />
                 <div className="settings">
                   <label>
@@ -799,7 +799,7 @@ function App() {
                   </button>
                 </div>
                 <small className="hint">
-                  仅采集拼多多批发站。可输入多个品类名称，在批发站搜索后逐件读取；也可在采集窗口打开批发站列表页后点「采集当前品类列表」。商品详情链接优先于搜索词。
+                  通过 Selenium 读取拼多多移动站已渲染的页面内容。可输入多个品类名称或商品链接；遇到登录和验证会停下等待人工处理。商品详情链接优先于搜索词。
                 </small>
               </section>
               <section className="panel info-panel">
@@ -816,7 +816,7 @@ function App() {
                     ["03", "销量与评价", "已拼/已售、评价提示"],
                     ["04", "店铺与物流", "店铺名、发货/包邮提示"],
                     ["05", "商品图片", "页面主图链接"],
-                    ["06", "商品属性", "页面内可识别规格文本"],
+                    ["06", "商品属性", "页面已展开的品牌、材质与规格"],
                   ].map((x) => (
                     <div className="field-row" key={x[0]}>
                       <span>{x[0]}</span>
@@ -831,8 +831,7 @@ function App() {
                 <div className="note">
                   <b>采集原则</b>
                   <p>
-                    只整理普通用户页面可见的商品信息。需要登录、验证或页面结构无法识别时，请在
-                    Edge 中人工处理；不绕过验证、不调用未公开接口。
+                    只整理普通用户页面已渲染的商品信息。Selenium 读取页面结构中的链接、文字、属性和原图；需要登录、验证时由用户在 Edge 中处理，不绕过验证、不调用未公开接口。
                   </p>
                 </div>
               </section>
@@ -882,12 +881,12 @@ function App() {
           <section className="panel help">
             <h2>使用流程</h2>
             <ol>
-              <li>打开 Edge 并登录拼多多批发站。</li>
+              <li>打开 Edge 并登录拼多多。</li>
               <li>
                 在应用打开的 Edge
-                中进入 pifa.pinduoduo.com 商品详情页，点击「读取当前页」；也可粘贴详情链接或输入关键词。
+                中进入 mobile.yangkeduo.com 商品详情页，点击「读取当前页」；也可粘贴详情链接或输入关键词。
               </li>
-              <li>搜索模式通过批发站的搜索框提交关键词，从结果页寻找可见商品链接，再依次读取详情。</li>
+              <li>搜索模式通过移动站的搜索框提交关键词，从结果页寻找可见商品链接，再依次读取详情。</li>
               <li>也可在同一个 Edge 标签页内打开品类列表，再点「采集当前品类列表」。</li>
               <li>在结果区查看记录并导出 CSV。</li>
             </ol>
