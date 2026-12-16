@@ -53,6 +53,37 @@ def edge_components():
     return Options, WebDriver
 
 
+def create_edge_driver(options):
+    """Use Selenium Manager to resolve a driver matching the installed Edge."""
+    from selenium.webdriver.edge.service import Service
+    from selenium.webdriver.common.selenium_manager import SeleniumManager
+    manager = SeleniumManager()
+    arguments = ['--browser', 'MicrosoftEdge', '--skip-driver-in-path']
+    if options.binary_location:
+        arguments += ['--browser-path', options.binary_location]
+    result = manager.binary_paths(arguments)
+    if not options.binary_location and result.get('browser_path'):
+        options.binary_location = result['browser_path']
+
+    class ManagedService(Service):
+        def env_path(self):
+            # Do not let SE_EDGEDRIVER override the resolved matching driver.
+            return None
+
+    service = ManagedService(executable_path=result['driver_path'])
+    try:
+        return edge_components()[1](options=options, service=service)
+    except Exception as exc:
+        message = str(exc)
+        if 'only supports Microsoft Edge version' in message or 'Current browser version is' in message:
+            raise RuntimeError(
+                'Edge 与 WebDriver 版本不匹配。请关闭采集应用，清理 '
+                '%USERPROFILE%\\.cache\\selenium 中的 msedgedriver 缓存，'
+                '再联网启动应用，让它重新下载匹配驱动。'
+            ) from exc
+        raise
+
+
 def write_private(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + '.tmp')
@@ -529,7 +560,7 @@ class Worker:
 
     def open(self):
         from selenium.common.exceptions import WebDriverException
-        Options, WebDriver = edge_components()
+        Options, _ = edge_components()
 
         if self.driver:
             try:
@@ -543,7 +574,7 @@ class Worker:
         if os.getenv('EDGE_BINARY'):
             options.binary_location = os.environ['EDGE_BINARY']
         options.add_argument(f'--user-data-dir={APP_DATA / "EdgeProfile"}')
-        self.driver = WebDriver(options=options)
+        self.driver = create_edge_driver(options)
         self.driver.set_page_load_timeout(25)
         self.driver.get(HOME)
         self.emit('browser_ready', message='Edge 已打开，可手动登录后开始采集')
@@ -1099,10 +1130,10 @@ class Worker:
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--smoke-test-edge']:
-        Options, WebDriver = edge_components()
+        Options, _ = edge_components()
         options = Options()
         options.add_argument('--headless=new')
-        with WebDriver(options=options) as driver:
+        with create_edge_driver(options) as driver:
             driver.set_page_load_timeout(15)
             driver.get('data:text/html,<title>edge-smoke-ok</title>')
             if driver.title != 'edge-smoke-ok':

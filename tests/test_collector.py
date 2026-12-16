@@ -26,6 +26,22 @@ class CollectorTest(unittest.TestCase):
         self.checkpoint_patch.stop()
         self.temp_dir.cleanup()
 
+    def test_edge_uses_managed_driver_even_with_stale_environment_override(self):
+        from selenium.webdriver.common.selenium_manager import SeleniumManager
+
+        options = collector.edge_components()[0]()
+        launch = mock.Mock()
+        with mock.patch.dict(os.environ, {'SE_EDGEDRIVER': 'old-driver-147.exe'}), \
+                mock.patch('selenium.webdriver.common.service.utils.free_port', return_value=12345), \
+                mock.patch.object(SeleniumManager, 'binary_paths', return_value={
+                    'driver_path': 'managed-driver-158.exe', 'browser_path': 'msedge.exe',
+                }) as resolve, mock.patch.object(collector, 'edge_components', return_value=(None, launch)):
+            collector.create_edge_driver(options)
+
+        self.assertIn('--skip-driver-in-path', resolve.call_args.args[0])
+        self.assertEqual(launch.call_args.kwargs['service'].path, 'managed-driver-158.exe')
+        self.assertEqual(options.binary_location, 'msedge.exe')
+
     def test_cloud_batch_identity_and_failure_are_emitted(self):
         worker = Worker()
         events = []
