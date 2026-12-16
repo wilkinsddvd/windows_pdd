@@ -19,6 +19,18 @@ APP_DATA = (Path(os.getenv('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) 
 CHECKPOINT_FILE = Path(os.getenv('PDD_CHECKPOINT_FILE') or APP_DATA / 'pifa-collection-checkpoint.json')
 
 
+def edge_user_data_dir():
+    configured = os.getenv('EDGE_USER_DATA_DIR')
+    if configured:
+        return Path(configured).expanduser()
+    if os.name == 'nt':
+        local_app_data = Path(os.getenv('LOCALAPPDATA', str(Path.home() / 'AppData/Local')))
+        return local_app_data / 'Microsoft/Edge/User Data'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Application Support/Microsoft Edge'
+    return Path.home() / '.config/microsoft-edge'
+
+
 def site_url(value):
     try:
         url = urlsplit(value)
@@ -569,18 +581,31 @@ class Worker:
                 return
             except WebDriverException:
                 self.close()
-        APP_DATA.mkdir(parents=True, exist_ok=True)
         options = Options()
         if os.getenv('EDGE_BINARY'):
             options.binary_location = os.environ['EDGE_BINARY']
-        options.add_argument(f'--user-data-dir={APP_DATA / "EdgeProfile"}')
-        self.driver = create_edge_driver(options)
+        options.add_argument(f'--user-data-dir={edge_user_data_dir()}')
+        profile = os.getenv('EDGE_PROFILE_DIRECTORY') or 'Default'
+        if profile in ('.', '..') or '/' in profile or '\\' in profile:
+            raise ValueError('EDGE_PROFILE_DIRECTORY 应为 Edge 资料目录名，例如 Default 或 Profile 1')
+        options.add_argument(f'--profile-directory={profile}')
+        try:
+            self.driver = create_edge_driver(options)
+        except Exception as exc:
+            message = str(exc).lower()
+            if 'user data directory is already in use' in message or 'user data directory is in use' in message:
+                raise RuntimeError('Edge 默认个人配置正在使用中。请先完全退出所有 Edge 窗口，再点击「打开 Edge 并登录」。') from exc
+            raise
         self.driver.set_page_load_timeout(25)
         self.driver.get(HOME)
         self.emit('browser_ready', message='Edge 已打开，可手动登录后开始采集')
 
     def inspect_current(self, detail, expected_id=None):
         current = self.driver.current_url
+        login_url = urlsplit(current)
+        if (login_url.scheme == 'https' and login_url.hostname == 'mms.pinduoduo.com'
+                and login_url.path.startswith('/login')):
+            return {'state': 'login'}
         if not site_url(current):
             return {'state': 'unexpected'}
         info = self.driver.execute_script(EXTRACT, detail)
@@ -947,7 +972,7 @@ class Worker:
 
     def finish(self, count, reason):
         active = getattr(self, '_active_run', None)
-        resumable = bool(active and reason in ('stopped', 'login', 'verification', 'unexpected', 'resume_unavailable'))
+        resumable = bool(active and reason in ('stopped', 'login', 'verification', 'unexpected', 'resume_unavailable', 'browser_disconnected'))
         checkpoint = None
         if active:
             active['count'] = count
@@ -965,6 +990,18 @@ class Worker:
                       total_received=checkpoint['total_received'], reason=reason)
         self._active_run = None
         self.emit('completed', count=count, reason=reason, **details)
+
+    def handle_browser_disconnect(self, exc):
+        from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, WebDriverException
+
+        message = str(exc).lower()
+        if not (isinstance(exc, (InvalidSessionIdException, NoSuchWindowException)) or
+                isinstance(exc, WebDriverException) and 'not connected to devtools' in message):
+            return False
+        self.close()
+        active = getattr(self, '_active_run', None)
+        self.finish(active['count'] if active else 0, 'browser_disconnected')
+        return True
 
     def sync_cloud(self, command):
         operation = command['operation']
@@ -1120,7 +1157,7 @@ class Worker:
                                         'ozon_warehouses', 'ozon_archive', 'ozon_stock', 'ozon_messages'):
                         self.emit('ozon_error', store_id=cmd.get('store_id', ''), background=bool(cmd.get('background')),
                                   message=str(exc)[:240] if isinstance(exc, ValueError) else 'Ozon 响应格式无效或请求失败，可重试')
-                    else:
+                    elif not self.handle_browser_disconnect(exc):
                         self.emit('error', message=(str(exc).split('Stacktrace:')[0].strip())[:350])
                 finally:
                     self.stop.clear()

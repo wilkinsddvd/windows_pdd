@@ -490,24 +490,27 @@ function App() {
         } else if (ev === "page_started") S(`正在读取${e.keyword ? `「${e.keyword}」搜索结果` : "当前商品列表"}第 ${e.page} 页`);
         else if (ev === "warning") S(e.message);
         else if (ev === "completed") {
-          Q("ready");
-          logAction("采集完成", `本轮取得 ${e.count} 件，${e.reason}`);
+          Q(e.reason === "browser_disconnected" ? "idle" : "ready");
+          logAction(e.reason === "browser_disconnected" ? "Edge 连接断开" : "采集完成", `本轮取得 ${e.count} 件，${e.reason}`);
           if (e.resumable && e.next_page && e.total_received !== undefined) {
             setCheckpoint({ run_id: "", keyword: e.keyword || "", next_page: e.next_page,
               total_received: e.total_received, reason: e.reason });
-          } else {
+          } else if (e.reason !== "browser_disconnected") {
             setCheckpoint(null);
           }
           S(
             (
               {
                 stopped: `已停止，本轮取得 ${e.count} 件；断点已保存，可点击「继续采集」`,
-                login: "拼多多要求登录；断点已保存。请在 Edge 手动登录后点击「继续采集」",
+                login: `${e.resumable ? "采集已暂停，断点已保存。" : "读取已停止。"}请在采集窗口完成拼多多官方登录；若提示「Token 不合法」，请从批发首页重新进入登录流程。确认能打开商品页后${e.resumable ? "点击「继续采集」" : "重新读取"}。`,
                 verification: "检测到登录或安全验证；断点已保存。请人工处理后点击「继续采集」",
                 no_links: "列表未识别到商品卡片；请确认页面已加载完成并登录拼多多后重试",
                 not_listing: "当前是商品详情页。请先在 Edge 打开品类列表，或点「读取当前页」",
                 unexpected: "页面异常跳转或商品 ID 不一致；已暂停，请人工检查后继续",
                 unavailable: "商品不可用",
+                browser_disconnected: e.resumable
+                  ? "Edge 连接已断开，断点已保存。请点击「打开 Edge」，检查登录状态后点击「继续采集」。"
+                  : "Edge 连接已断开。请点击「打开 Edge」重新连接。",
                 not_product: "请先在采集窗口打开一个商品详情页",
                 empty:
                   "商品页尚未显示可识别的标题；加载完成后可点「读取当前页」",

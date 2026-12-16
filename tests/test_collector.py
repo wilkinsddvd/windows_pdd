@@ -26,6 +26,32 @@ class CollectorTest(unittest.TestCase):
         self.checkpoint_patch.stop()
         self.temp_dir.cleanup()
 
+    def test_disconnect_saves_progress_and_clears_session(self):
+        from selenium.common.exceptions import InvalidSessionIdException
+
+        worker = Worker()
+        stale_driver = mock.Mock()
+        worker.driver = stale_driver
+        worker.emit = mock.Mock()
+        worker.inspect = mock.Mock(side_effect=InvalidSessionIdException('not connected to DevTools'))
+        url = HOME + 'goods/detail/?gid=123'
+        with self.assertRaises(InvalidSessionIdException) as failure:
+            worker.collect({'product_url': url})
+        self.assertTrue(worker.handle_browser_disconnect(failure.exception))
+        stale_driver.quit.assert_called_once()
+        self.assertIsNone(worker.driver)
+        saved = collector.read_checkpoint()
+        self.assertEqual(saved['command']['product_url'], url)
+        self.assertEqual(saved['reason'], 'browser_disconnected')
+        self.assertTrue(worker.emit.call_args.kwargs['resumable'])
+
+    def test_merchant_sso_pauses_for_manual_login(self):
+        worker = Worker()
+        worker.driver = mock.Mock()
+        worker.driver.current_url = 'https://mms.pinduoduo.com/login/sso?platform=wholesale'
+        self.assertEqual(worker.inspect_current(False), {'state': 'login'})
+        worker.driver.execute_script.assert_not_called()
+
     def test_edge_uses_managed_driver_even_with_stale_environment_override(self):
         from selenium.webdriver.common.selenium_manager import SeleniumManager
 
@@ -41,6 +67,21 @@ class CollectorTest(unittest.TestCase):
         self.assertIn('--skip-driver-in-path', resolve.call_args.args[0])
         self.assertEqual(launch.call_args.kwargs['service'].path, 'managed-driver-158.exe')
         self.assertEqual(options.binary_location, 'msedge.exe')
+
+    def test_open_edge_uses_selected_profile_and_reuses_live_session(self):
+        worker = Worker()
+        worker.emit = mock.Mock()
+        root = str(Path(self.temp_dir.name) / 'Edge User Data')
+        with mock.patch.dict(os.environ, {'EDGE_USER_DATA_DIR': root, 'EDGE_PROFILE_DIRECTORY': 'Profile 1'}), \
+                mock.patch.object(collector, 'create_edge_driver') as launch:
+            worker.open()
+            worker.open()
+
+        launch.assert_called_once()
+        arguments = launch.call_args.args[0].arguments
+        self.assertIn(f'--user-data-dir={root}', arguments)
+        self.assertIn('--profile-directory=Profile 1', arguments)
+        launch.return_value.get.assert_called_once_with(HOME)
 
     def test_cloud_batch_identity_and_failure_are_emitted(self):
         worker = Worker()
