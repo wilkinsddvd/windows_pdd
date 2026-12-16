@@ -34,6 +34,8 @@ const CLOUD_URL_KEY = "pdd-cloud-url";
 const CLOUD_AUTO_KEY = "pdd-cloud-auto";
 const CLOUD_INTERVAL_KEY = "pdd-cloud-auto-minutes";
 const CLOUD_LAST_SYNC_KEY = "pdd-cloud-last-sync";
+const CLOUD_QUEUE_KEY = "pdd-cloud-upload-queue-v1";
+const CLOUD_LAST_UPLOAD_KEY = "pdd-cloud-last-upload";
 const OZON_STORES_KEY = "pdd-ozon-stores-v1";
 type PoolCloudRecord = { product_id: string; updated_at: string; deleted: boolean; payload: Product };
 type OzonStore = { id: string; name: string; clientId: string };
@@ -46,9 +48,9 @@ type CollectorEvent =
   | { event: "page_started"; page: number; keyword?: string }
   | { event: "product_collected"; product: Product; current: number; total: number; title: string }
   | { event: "completed"; count: number; reason: string }
-  | { event: "cloud_error"; message: string }
+  | { event: "cloud_error"; message: string; operation?: string; batch_id?: string | null }
   | { event: "ozon_error"; message: string }
-  | { event: "cloud_uploaded"; count: number; changed: number }
+  | { event: "cloud_uploaded"; count: number; changed: number; batch_id?: string | null }
   | { event: "cloud_downloaded"; items: Product[]; total: number }
   | { event: "cloud_synced"; products: Product[]; pool: PoolCloudRecord[]; product_total: number; pool_total: number; product_changed: number; pool_changed: number; synced_at: string }
   | { event: "ozon_submitted"; count: number; task_id: number; store_id: string }
@@ -75,6 +77,21 @@ function loadPool(): Product[] {
     })) : [];
   } catch {
     return [];
+  }
+}
+function loadUploadQueue(): Product[] {
+  try {
+    const rows = JSON.parse(localStorage.getItem(CLOUD_QUEUE_KEY) || "[]");
+    return Array.isArray(rows) ? rows.filter((p: Product) => p?.product_id && p?.captured_at) : [];
+  } catch {
+    return [];
+  }
+}
+function persistUploadQueue(rows: Product[]) {
+  try {
+    localStorage.setItem(CLOUD_QUEUE_KEY, JSON.stringify(rows));
+  } catch {
+    // Products remain in the in-memory queue and will be retried during this session.
   }
 }
 function loadStores(): OzonStore[] {
@@ -135,9 +152,15 @@ function App() {
     return [1, 5, 15, 30].includes(saved) ? saved : 5;
   });
   const [lastSync, setLastSync] = useState(() => localStorage.getItem(CLOUD_LAST_SYNC_KEY) || "");
+  const [uploadQueue, setUploadQueue] = useState<Product[]>(loadUploadQueue);
+  const [lastUpload, setLastUpload] = useState(() => localStorage.getItem(CLOUD_LAST_UPLOAD_KEY) || "");
+  const [uploadRetryAt, setUploadRetryAt] = useState(0);
+  const [cloudTokenStored, setCloudTokenStored] = useState(false);
   const [autoRetryTick, setAutoRetryTick] = useState(0);
   const [pool, setPool] = useState<Product[]>(loadPool);
   const cloudRunning = useRef(false);
+  const uploadQueueRef = useRef(uploadQueue);
+  const uploadInFlight = useRef<{ batchId: string; items: Array<{ product_id?: string; captured_at: string }> } | null>(null);
   const syncData = useRef({ products, pool });
   syncData.current = { products, pool };
   const activePool = pool.filter((p) => !p.deleted_at);
@@ -155,7 +178,7 @@ function App() {
   const [chats, setChats] = useState<OzonChat[]>([]);
   const [unread, setUnread] = useState(0);
   const checkOzonStatus = async () => { if (!ozonTask || !ozon.clientId || !ozon.apiKey) return; setOzonBusy(true); setOzonStatus("正在查询导入状态…"); try { await invoke("ozon_import_status", { clientId: ozon.clientId.trim(), apiKey: ozon.apiKey.trim(), taskId: ozonTask, storeId: selectedStoreId }); } catch (e) { setOzonBusy(false); setOzonStatus(String(e)); } };
-  const busy = cloudBusy || ["running", "opening", "stopping"].includes(phase);
+  const busy = ["running", "opening", "stopping"].includes(phase);
   useEffect(() => {
     try {
       localStorage.setItem("pdd-products-v1", JSON.stringify(products));
@@ -180,6 +203,61 @@ function App() {
   }, [selectedStoreId, stores]);
   useEffect(() => { localStorage.setItem(CLOUD_AUTO_KEY, String(autoSync)); }, [autoSync]);
   useEffect(() => { localStorage.setItem(CLOUD_INTERVAL_KEY, String(syncMinutes)); }, [syncMinutes]);
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<string | null>("load_cloud_token")
+      .then((token) => {
+        if (!cancelled && token) {
+          setCloudToken(token);
+          setCloudTokenStored(true);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+  const replaceUploadQueue = (update: (old: Product[]) => Product[]) => {
+    setUploadQueue((old) => {
+      const next = update(old);
+      uploadQueueRef.current = next;
+      persistUploadQueue(next);
+      return next;
+    });
+  };
+  const enqueueUpload = (item: Product) => {
+    if (!item.product_id || !item.captured_at) return;
+    replaceUploadQueue((old) => {
+      const pending = new Map(old.map((p) => [p.product_id, p]));
+      const existing = pending.get(item.product_id);
+      if (!existing || Date.parse(item.captured_at) >= Date.parse(existing.captured_at)) {
+        pending.set(item.product_id, item);
+      }
+      return [...pending.values()];
+    });
+  };
+  const saveCloudToken = async () => {
+    const token = cloudToken.trim();
+    if (!/^[A-Za-z0-9_~-]{32,128}$/.test(token)) {
+      setCloudStatus("API 令牌须为 32 至 128 位字母、数字、_、~ 或 -。");
+      return;
+    }
+    try {
+      await invoke("save_cloud_token", { token });
+      setCloudTokenStored(true);
+      setCloudStatus("API 令牌已保存到系统钥匙串；后续启动时自动启用采集上传。");
+    } catch (e) {
+      setCloudStatus(`令牌保存失败：${String(e)}`);
+    }
+  };
+  const clearCloudToken = async () => {
+    try {
+      await invoke("delete_cloud_token");
+      setCloudTokenStored(false);
+      setCloudToken("");
+      setCloudStatus("已从系统钥匙串清除 API 令牌；待上传商品仍保留在队列中。");
+    } catch (e) {
+      setCloudStatus(`令牌清除失败：${String(e)}`);
+    }
+  };
   const addToPool = () => setPool(old => {
     const m = new Map(old.map(p => [p.product_id || p.product_url, p]));
     products.forEach(p => {
@@ -237,17 +315,39 @@ function App() {
       ({ payload: e }) => {
         const ev = e.event;
         if (ev === "cloud_error") {
+          const failedUpload = uploadInFlight.current;
           cloudRunning.current = false;
           setCloudBusy(false);
-          setCloudStatus(e.message);
+          if (failedUpload && e.batch_id === failedUpload.batchId) {
+            uploadInFlight.current = null;
+            setUploadRetryAt(Date.now() + 15000);
+            setCloudStatus(`自动上传失败：${e.message}。${uploadQueueRef.current.length} 件商品保留在待上传队列，将自动重试。`);
+          } else {
+            setCloudStatus(e.message);
+          }
           setAutoRetryTick((tick) => tick + 1);
         } else if (ev === "ozon_error") {
           setOzonBusy(false);
           setOzonStatus(e.message);
         } else if (ev === "cloud_uploaded") {
+          const completedUpload = uploadInFlight.current;
           cloudRunning.current = false;
           setCloudBusy(false);
-          setCloudStatus(`已提交 ${e.count} 件，云端新增或更新 ${e.changed} 件`);
+          if (completedUpload && e.batch_id === completedUpload.batchId) {
+            const sent = new Map(completedUpload.items.map((p) => [p.product_id, p.captured_at]));
+            replaceUploadQueue((old) => old.filter((p) => {
+              const sentAt = sent.get(p.product_id);
+              return !sentAt || Date.parse(p.captured_at) > Date.parse(sentAt);
+            }));
+            uploadInFlight.current = null;
+            setUploadRetryAt(0);
+            const uploadedAt = new Date().toISOString();
+            setLastUpload(uploadedAt);
+            localStorage.setItem(CLOUD_LAST_UPLOAD_KEY, uploadedAt);
+            setCloudStatus(`自动上传完成：${e.count} 件（云端新增或更新 ${e.changed} 件），待上传队列已更新。`);
+          } else {
+            setCloudStatus(`已提交 ${e.count} 件，云端新增或更新 ${e.changed} 件`);
+          }
         } else if (ev === "cloud_downloaded") {
           cloudRunning.current = false;
           setCloudBusy(false);
@@ -307,6 +407,7 @@ function App() {
             ...old.filter((x) => x.product_id !== item.product_id),
             item,
           ]);
+          enqueueUpload(item);
           S(`已读取 ${e.current}/${e.total}：${e.title}`);
         } else if (ev === "page_started") S(`正在读取${e.keyword ? `「${e.keyword}」搜索结果` : "当前商品列表"}第 ${e.page} 页`);
         else if (ev === "warning") S(e.message);
@@ -334,6 +435,10 @@ function App() {
           S("采集遇到问题");
         } else if (ev === "exited") {
           cloudRunning.current = false;
+          if (uploadInFlight.current) {
+            uploadInFlight.current = null;
+            setUploadRetryAt(Date.now() + 5000);
+          }
           setCloudBusy(false);
           Q("idle");
           S(e.message);
@@ -388,6 +493,52 @@ function App() {
       E(String(e));
     }
   };
+  const uploadQueuedProducts = async () => {
+    if (cloudRunning.current || navigator.onLine === false) return;
+    const token = cloudToken.trim();
+    const base = cloudUrl.trim();
+    if (!token || !base) return;
+    const pending = uploadQueueRef.current
+      .filter((p) => p.product_id && p.captured_at)
+      .slice(0, 50);
+    if (!pending.length) return;
+    const batchId = globalThis.crypto?.randomUUID?.() || `upload_${Date.now()}`;
+    cloudRunning.current = true;
+    uploadInFlight.current = {
+      batchId,
+      items: pending.map((p) => ({ product_id: p.product_id, captured_at: p.captured_at })),
+    };
+    setCloudBusy(true);
+    setCloudStatus(`正在自动上传 ${pending.length} 件采集商品…`);
+    try {
+      localStorage.setItem(CLOUD_URL_KEY, base);
+      await invoke("sync_cloud", {
+        operation: "upload", base, token, items: pending, pool: [], batchId,
+      });
+    } catch (e) {
+      cloudRunning.current = false;
+      uploadInFlight.current = null;
+      setCloudBusy(false);
+      setUploadRetryAt(Date.now() + 15000);
+      setCloudStatus(`自动上传未启动：${String(e)}。商品保留在队列中，将自动重试。`);
+    }
+  };
+  useEffect(() => {
+    if (!uploadQueue.length || cloudBusy || cloudRunning.current || !cloudToken.trim() || !cloudUrl.trim()) return;
+    const delay = Math.max(700, uploadRetryAt - Date.now());
+    const run = () => void uploadQueuedProducts();
+    window.addEventListener("online", run);
+    if (navigator.onLine === false) {
+      return () => { window.removeEventListener("online", run); };
+    }
+    const timer = window.setTimeout(run, delay);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("online", run);
+    };
+    // 自动上传直接读取最新队列；队列变化会重新安排下一批。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploadQueue, cloudBusy, cloudToken, cloudUrl, uploadRetryAt]);
   const syncCloud = async (operation: "upload" | "download" | "sync") => {
     if (cloudRunning.current) return;
     if (navigator.onLine === false) {
@@ -414,6 +565,7 @@ function App() {
         operation, base: cloudUrl.trim(), token: cloudToken.trim(),
         items: operation === "upload" ? latest.products : operation === "sync" ? latest.products : [],
         pool: operation === "sync" ? poolRecords : [],
+        batchId: null,
       });
     } catch (e) {
       cloudRunning.current = false;
@@ -497,8 +649,8 @@ function App() {
           </button>
         ))}
         <div className="aside-bottom">
-          <b>本地运行</b>
-          <small>由 Edge 提供浏览会话</small>
+          <b>{uploadQueue.length ? `待上传 ${uploadQueue.length} 件` : cloudToken.trim() ? "自动上传已启用" : "自动上传待配置"}</b>
+          <small>云端 211.101.247.7</small>
         </div>
       </aside>
       <main>
@@ -508,7 +660,7 @@ function App() {
             <h1>{tab}</h1>
           </div>
           <div className="header-status" role="status">
-            <span className={busy ? "pulse" : ""} />
+            <span className={busy || cloudBusy ? "pulse" : ""} />
             {status}
           </div>
         </header>
@@ -619,7 +771,7 @@ function App() {
                   </button>
                   <button
                     className="secondary"
-                    disabled={cloudBusy || phase !== "ready"}
+                    disabled={phase !== "ready"}
                     onClick={() => void start("detail")}
                   >
                     读取当前页
@@ -694,15 +846,25 @@ function App() {
         {tab === "商品池" && <ProductPool pool={activePool} onEdit={setEditing} onRemove={id => setPool(old => old.map(p => p.product_id === id ? touch(p, true) : p))} ozon={ozon} setOzon={setOzon} busy={ozonBusy} status={ozonStatus} taskId={ozonTask} onCheck={() => void checkOzonStatus()} onSubmit={() => void submitOzon(activePool.filter(p => p.ozon_status === "待上架"))} onMark={id => setPool(old => old.map(p => p.product_id === id ? touch({ ...p, ozon_status: p.ozon_status === "待上架" ? "待编辑" : "待上架" }) : p))} stores={stores} selectedStoreId={selectedStoreId} storeName={storeName} setStoreName={setStoreName} onSelectStore={id => { setOzonTask(""); setWarehouses([]); setWarehouseId(0); setSelectedStoreId(id); }} onNewStore={() => { setOzonTask(""); setSelectedStoreId(""); setStoreName(""); setOzon({clientId:"",apiKey:""}); setWarehouses([]); setWarehouseId(0); }} onSaveStore={() => void saveOzonStore()} onValidate={() => void runOzonCommand("ozon_validate", {}, "正在验证 Ozon 店铺连接…")} onWarehouses={() => void runOzonCommand("ozon_warehouses", {}, "正在读取 Ozon 仓库…")} warehouses={warehouses} warehouseId={warehouseId} setWarehouseId={setWarehouseId} stockQty={stockQty} setStockQty={setStockQty} onArchive={(items, archive) => void runOzonCommand("ozon_archive", { productIds: items.map(p => p.ozon_product_id), archive }, archive ? "正在归档下架…" : "正在恢复商品…")} onStock={items => void runOzonCommand("ozon_stock", { items, warehouseId, stock: stockQty }, "正在更新库存…")} chats={chats} unread={unread} onMessages={() => void runOzonCommand("ozon_messages", {}, "正在接收 Ozon 官方聊天消息…")} />}
         {tab === "云端同步" && (
           <section className="panel form-panel">
-            <div className="panel-heading"><div><b>同步商品库</b><small>云端 API：xuanpin.wasapi.cn</small></div></div>
+            <div className="panel-heading">
+              <div>
+                <b>采集自动上传与云同步</b>
+                <small>云服务器：211.101.247.7 · API：xuanpin.wasapi.cn</small>
+              </div>
+              <span className="tag">{uploadQueue.length ? `待上传 ${uploadQueue.length}` : cloudToken.trim() ? "自动上传已启用" : "需配置令牌"}</span>
+            </div>
             <label className="field-title" htmlFor="cloud-url">API 地址</label>
-            <input id="cloud-url" value={cloudUrl} onChange={e => setCloudUrl(e.target.value)} disabled={busy} />
-            <label className="field-title" htmlFor="cloud-token">API 令牌（仅当前会话）</label>
-            <input id="cloud-token" type="password" autoComplete="off" value={cloudToken} onChange={e => setCloudToken(e.target.value)} disabled={busy} />
+            <input id="cloud-url" value={cloudUrl} onChange={e => setCloudUrl(e.target.value)} disabled={cloudBusy} />
+            <label className="field-title" htmlFor="cloud-token">云端 API 令牌{cloudTokenStored ? "（已存入系统钥匙串）" : "（尚未保存）"}</label>
+            <input id="cloud-token" type="password" autoComplete="off" value={cloudToken} onChange={e => setCloudToken(e.target.value)} disabled={cloudBusy} />
             <div className="actions">
-              <button className="primary" disabled={busy || !cloudToken.trim() || !cloudUrl.trim()} onClick={() => void syncCloud("sync")}>立即双向同步</button>
-              <button className="secondary" disabled={busy || !cloudToken.trim() || !cloudUrl.trim() || !products.length} onClick={() => void syncCloud("upload")}>仅上传本地商品</button>
-              <button className="secondary" disabled={busy || !cloudToken.trim() || !cloudUrl.trim()} onClick={() => void syncCloud("download")}>拉取最近商品</button>
+              <button className="primary" disabled={!cloudToken.trim() || !/^[A-Za-z0-9_~-]{32,128}$/.test(cloudToken.trim())} onClick={() => void saveCloudToken()}>保存令牌并启用自动上传</button>
+              {cloudTokenStored && <button className="secondary" disabled={cloudBusy} onClick={() => void clearCloudToken()}>清除已保存令牌</button>}
+            </div>
+            <div className="actions">
+              <button className="primary" disabled={cloudBusy || !cloudToken.trim() || !cloudUrl.trim()} onClick={() => void syncCloud("sync")}>立即双向同步</button>
+              <button className="secondary" disabled={cloudBusy || !cloudToken.trim() || !cloudUrl.trim() || (!products.length && !uploadQueue.length)} onClick={() => void syncCloud("upload")}>上传本地商品</button>
+              <button className="secondary" disabled={cloudBusy || !cloudToken.trim() || !cloudUrl.trim()} onClick={() => void syncCloud("download")}>拉取最近商品</button>
             </div>
             <p role="status">{cloudStatus}</p>
             <div className="auto-sync">
@@ -713,7 +875,7 @@ function App() {
                 </select>
               </label>
             </div>
-            <small className="hint">开启后会在启动、联网和修改令牌后自动同步，并按所选间隔持续执行；失败后 15 秒重试。上传前自动合并较新记录，删除也会同步。API 令牌仅保留在当前会话，关闭应用后需要重新填写。{lastSync && ` 上次成功：${new Date(lastSync).toLocaleString()}`}</small>
+            <small className="hint">新采集商品会立即进入待上传队列，每批最多 50 件；上传失败或离线时保留队列，并在联网后自动重试。令牌使用系统钥匙串保存，不会写入商品数据或云端。{lastUpload && ` 上次自动上传：${new Date(lastUpload).toLocaleString()}。`}{lastSync && ` 上次双向同步：${new Date(lastSync).toLocaleString()}。`}</small>
           </section>
         )}
         {tab === "使用说明" && (

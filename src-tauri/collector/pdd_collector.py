@@ -328,11 +328,15 @@ def ozon_request(client_id, api_key, items, category_id, type_id, warehouse_id):
 class Worker:
     def __init__(self):
         self.commands = queue.Queue()
+        self.cloud_commands = queue.Queue()
+        self.output_lock = threading.Lock()
         self.stop = threading.Event()
         self.driver = None
+        threading.Thread(target=self.process_cloud_commands, daemon=True).start()
 
     def emit(self, event, **data):
-        print(json.dumps({'event': event, **data}, ensure_ascii=False), flush=True)
+        with self.output_lock:
+            print(json.dumps({'event': event, **data}, ensure_ascii=False), flush=True)
 
     def read_commands(self):
         for line in sys.stdin:
@@ -346,10 +350,18 @@ class Worker:
             if action in ('stop', 'shutdown'):
                 self.stop.set()
                 if action == 'shutdown':
+                    self.cloud_commands.put(None)
                     break
-            elif action in ('start_login', 'collect', 'cloud', 'ozon_import', 'ozon_status'):
+            elif action == 'cloud':
+                # Cloud traffic has its own queue so collected items can upload while
+                # the browser-driving collector is busy processing subsequent pages.
+                self.cloud_commands.put(cmd)
+            elif action in ('start_login', 'collect', 'ozon_import', 'ozon_status',
+                            'ozon_validate', 'ozon_warehouses', 'ozon_archive',
+                            'ozon_stock', 'ozon_messages'):
                 self.commands.put(cmd)
         self.stop.set()
+        self.cloud_commands.put(None)
         self.commands.put({'action': 'shutdown'})
 
     def close(self):
@@ -568,13 +580,14 @@ class Worker:
     def sync_cloud(self, command):
         operation = command['operation']
         base, token = command['base'].strip(), command['token'].strip()
+        batch_id = command.get('batch_id')
         if operation == 'upload':
             items = command['items']
             changed = 0
             for i in range(0, len(items), 50):
                 result = cloud_request(base, token, operation, items[i:i + 50])
                 changed += result['changed']
-            self.emit('cloud_uploaded', count=len(items), changed=changed)
+            self.emit('cloud_uploaded', count=len(items), changed=changed, batch_id=batch_id)
         elif operation == 'download':
             result = cloud_request(base, token, operation)
             self.emit('cloud_downloaded', items=result['items'], total=result['total'])
@@ -605,6 +618,22 @@ class Worker:
             )
         else:
             raise ValueError('未知云端操作')
+
+    def process_cloud_commands(self):
+        while True:
+            cmd = self.cloud_commands.get()
+            if cmd is None:
+                return
+            try:
+                self.sync_cloud(cmd)
+            except Exception as exc:
+                self.emit(
+                    'cloud_error',
+                    message=(str(exc)[:200] if isinstance(exc, ValueError)
+                             else '云端响应格式无效或同步失败，可重试'),
+                    operation=cmd.get('operation'),
+                    batch_id=cmd.get('batch_id'),
+                )
 
     def import_ozon(self, command):
         result = ozon_import(command['client_id'], command['api_key'], command.get('items', []))
@@ -643,8 +672,6 @@ class Worker:
                 try:
                     if cmd['action'] == 'start_login':
                         self.open()
-                    elif cmd['action'] == 'cloud':
-                        self.sync_cloud(cmd)
                     elif cmd['action'] == 'ozon_import':
                         self.import_ozon(cmd)
                     elif cmd['action'] == 'ozon_status':
@@ -655,10 +682,8 @@ class Worker:
                     else:
                         self.collect(cmd)
                 except Exception as exc:
-                    if cmd['action'] == 'cloud':
-                        self.emit('cloud_error', message=str(exc)[:200] if isinstance(exc, ValueError) else '云端响应格式无效或同步失败，可重试')
-                    elif cmd['action'] in ('ozon_import', 'ozon_status', 'ozon_validate',
-                                           'ozon_warehouses', 'ozon_archive', 'ozon_stock', 'ozon_messages'):
+                    if cmd['action'] in ('ozon_import', 'ozon_status', 'ozon_validate',
+                                        'ozon_warehouses', 'ozon_archive', 'ozon_stock', 'ozon_messages'):
                         self.emit('ozon_error', message=str(exc)[:240] if isinstance(exc, ValueError) else 'Ozon 响应格式无效或请求失败，可重试')
                     else:
                         self.emit('error', message=(str(exc).split('Stacktrace:')[0].strip())[:350])

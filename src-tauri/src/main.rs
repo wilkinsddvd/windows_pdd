@@ -75,10 +75,10 @@ fn start_collector(
 
 #[tauri::command]
 fn sync_cloud(app: AppHandle, state: State<Collector>, operation: String,
-    base: String, token: String, items: Vec<Value>, pool: Vec<Value>,
+    base: String, token: String, items: Vec<Value>, pool: Vec<Value>, batch_id: Option<String>,
 ) -> Result<(), String> {
     send(app, state, json!({"action": "cloud", "operation": operation,
-        "base": base, "token": token, "items": items, "pool": pool}))
+        "base": base, "token": token, "items": items, "pool": pool, "batch_id": batch_id}))
 }
 
 #[tauri::command]
@@ -144,6 +144,38 @@ fn delete_ozon_key(store_id: String) -> Result<(), String> {
     }
 }
 
+fn cloud_token_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new("cn.local.pdd-positive.cloud", "api-token").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_cloud_token(token: String) -> Result<(), String> {
+    let token = token.trim();
+    if !(32..=128).contains(&token.len())
+        || !token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '~' | '-'))
+    {
+        return Err("API 令牌须为 32 至 128 位字母、数字、_、~ 或 -".into());
+    }
+    cloud_token_entry()?.set_password(token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_cloud_token() -> Result<Option<String>, String> {
+    match cloud_token_entry()?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn delete_cloud_token() -> Result<(), String> {
+    match cloud_token_entry()?.delete_password() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[tauri::command]
 fn stop_collector(state: State<Collector>) -> Result<(), String> {
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
@@ -157,7 +189,8 @@ fn main() {
     tauri::Builder::default()
         .manage(Collector::default())
         .invoke_handler(tauri::generate_handler![start_login, start_collector, stop_collector, sync_cloud,
-            import_ozon, ozon_import_status, ozon_command, save_ozon_key, load_ozon_key, delete_ozon_key])
+            import_ozon, ozon_import_status, ozon_command, save_ozon_key, load_ozon_key, delete_ozon_key,
+            save_cloud_token, load_cloud_token, delete_cloud_token])
         .run(tauri::generate_context!())
         .expect("tauri runtime error");
 }

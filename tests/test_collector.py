@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -13,6 +14,37 @@ import pdd_collector as collector  # noqa: E402
 
 
 class CollectorTest(unittest.TestCase):
+    def test_cloud_batch_identity_and_failure_are_emitted(self):
+        worker = Worker()
+        events = []
+        worker.emit = lambda event, **data: events.append((event, data))
+        with mock.patch.object(collector, 'cloud_request', return_value={'changed': 1}):
+            worker.sync_cloud({
+                'operation': 'upload', 'base': 'https://example.test',
+                'token': 'a' * 64, 'items': [{'product_id': '123'}],
+                'batch_id': 'auto-batch-1',
+            })
+        self.assertEqual(events[0][0], 'cloud_uploaded')
+        self.assertEqual(events[0][1]['batch_id'], 'auto-batch-1')
+
+        completed = threading.Event()
+        failures = []
+
+        def fail(_command):
+            raise ValueError('network down')
+
+        def capture(event, **data):
+            failures.append((event, data))
+            completed.set()
+
+        worker.sync_cloud = fail
+        worker.emit = capture
+        worker.cloud_commands.put({'operation': 'upload', 'batch_id': 'auto-batch-2'})
+        self.assertTrue(completed.wait(1))
+        self.assertEqual(failures[0][0], 'cloud_error')
+        self.assertEqual(failures[0][1]['batch_id'], 'auto-batch-2')
+        self.assertEqual(failures[0][1]['operation'], 'upload')
+
     def test_ozon_store_actions_build_official_payloads(self):
         calls = []
         def fake_api(client_id, api_key, path, payload):
