@@ -46,7 +46,7 @@ class ApiTest(unittest.TestCase):
 
     def product(self, **updates):
         return {'product_id': '123456789', 'title': '测试收纳盒',
-                'product_url': 'https://mobile.yangkeduo.com/goods1.html?goods_id=123456789',
+                'product_url': 'https://pifa.pinduoduo.com/goods/detail?gid=123456789&from=list',
                 'captured_at': datetime.now(timezone.utc).isoformat(),
                 'attributes': ['材质：塑料'], **updates}
 
@@ -63,13 +63,13 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(result['total'], 1)
         self.assertEqual(result['items'][0]['title'], '后来更新')
         self.assertEqual(result['items'][0]['product_url'],
-                         'https://mobile.yangkeduo.com/goods.html?goods_id=123456789')
+                         'https://pifa.pinduoduo.com/goods/detail/?gid=123456789')
         self.assertEqual(json.load(self.request('/v1/products?limit=1&offset=1'))['items'], [])
 
     def test_reject_hostile_or_invalid_data(self):
         bad = [self.product(product_id='../etc/passwd'), self.product(title=''),
                self.product(image_url='file:///tmp/secrets'),
-               self.product(product_url='https://pifa.pinduoduo.com/goods/detail/?gid=123456789'),
+               self.product(product_url='https://pifa.pinduoduo.com/goods/detail/?gid=987'),
                self.product(captured_at='2026-01-01T00:00:00'),
                self.product(attributes={'secret': 'value'})]
         for item in bad:

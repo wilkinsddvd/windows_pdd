@@ -122,14 +122,14 @@ class CollectorTest(unittest.TestCase):
                 collector.ozon_validate_credentials('6406005', 'key')
 
     def test_urls(self):
-        self.assertEqual(product_id('https://mobile.yangkeduo.com/goods.html?goods_id=12345&sn=1'), '12345')
-        self.assertEqual(product_id('https://mobile.pinduoduo.com/goods1.html?goods_id=12345'), '12345')
-        for url in ('https://mobile.yangkeduo.com.evil.example/goods.html?goods_id=12345',
-                    'http://mobile.yangkeduo.com/goods.html?goods_id=12345',
-                    'https://mobile.yangkeduo.com/search_result.html?goods_id=12345',
-                    'https://mobile.yangkeduo.com/goods.html?goods_id=1&goods_id=2',
-                    'https://pifa.pinduoduo.com/goods/detail/?gid=12345',
-                    'https://mobile.yangkeduo.com/login.html?goods_id=12345'):
+        self.assertEqual(product_id(HOME + 'goods/detail/?gid=12345&sn=1'), '12345')
+        self.assertEqual(product_id(HOME + 'goods/detail?gid=12345'), '12345')
+        for url in ('https://mobile.yangkeduo.com/goods.html?goods_id=12345',
+                    'https://pifa.pinduoduo.com.evil.example/goods/detail/?gid=12345',
+                    'http://pifa.pinduoduo.com/goods/detail/?gid=12345',
+                    HOME + 'goods/detail/?gid=1&gid=2',
+                    HOME + 'goods/detail/?gid=1&gid=',
+                    HOME + 'login.html?gid=12345'):
             with self.subTest(url=url):
                 self.assertIsNone(product_id(url))
 
@@ -138,48 +138,27 @@ class CollectorTest(unittest.TestCase):
                          ['厨房收纳', '露营灯', '宠物用品'])
         self.assertEqual(len(search_terms(','.join(f'类目{i}' for i in range(30)))), 20)
 
-    def test_search_opens_mobile_search_control_before_filling_input(self):
+    def test_search_uses_visible_wholesale_input(self):
         worker = Worker()
         hidden = SimpleNamespace(is_displayed=lambda: False, is_enabled=lambda: True)
         visible = mock.Mock()
-        visible.is_displayed.return_value = True
-        visible.is_enabled.return_value = True
         driver = mock.Mock()
         driver.find_elements.side_effect = [[hidden], [visible], []]
-        driver.current_url = HOME
-        search_control = SimpleNamespace(click=mock.Mock())
-        driver.execute_script.return_value = search_control
         worker.driver = driver
         worker.inspect_current = mock.Mock(return_value={'state': 'ok'})
         worker.stop.wait = mock.Mock(return_value=False)
-
-        result = worker.search('收纳盒', 2)
-
-        self.assertEqual(result, {'state': 'ok'})
-        driver.execute_script.assert_called_once()
-        search_control.click.assert_called_once_with()
+        self.assertEqual(worker.search('收纳盒', 2), {'state': 'ok'})
+        driver.get.assert_called_once_with(HOME)
         visible.send_keys.assert_any_call('收纳盒')
-        self.assertEqual(worker.inspect_current.call_count, 2)
 
-    def test_search_returns_login_when_mobile_search_entry_requires_login(self):
+    def test_wholesale_search_stops_on_login(self):
         worker = Worker()
-        hidden = SimpleNamespace(is_displayed=lambda: False, is_enabled=lambda: True)
-        driver = mock.Mock()
-        driver.current_url = HOME
-        driver.find_elements.return_value = [hidden]
-
-        def open_search(*_args):
-            driver.current_url = HOME + 'login.html?from=search'
-            return True
-
-        driver.execute_script.side_effect = open_search
-        worker.driver = driver
-        worker.inspect_current = mock.Mock(return_value={'state': 'ok'})
-
+        worker.driver = mock.Mock()
+        worker.inspect_current = mock.Mock(side_effect=[{'state': 'ok'}, {'state': 'login'}])
         self.assertEqual(worker.search('收纳盒', 2), {'state': 'login'})
-        driver.execute_script.assert_called_once()
+        worker.driver.find_elements.assert_not_called()
 
-    def test_mobile_cards_are_clicked_deduplicated_and_limited(self):
+    def test_wholesale_cards_are_clicked_deduplicated_and_limited(self):
         worker = Worker()
         listing = HOME + 'search_result.html?search_key=收纳盒'
         list_info = {
@@ -191,7 +170,7 @@ class CollectorTest(unittest.TestCase):
         worker.emit = lambda event, **data: events.append((event, data))
         worker.search = lambda keyword, delay: list_info
         worker.open_card = mock.Mock(side_effect=lambda signature, index: setattr(
-            worker.driver, 'current_url', HOME + f'goods.html?goods_id={100 + index}') is None)
+            worker.driver, 'current_url', HOME + f'goods/detail/?gid={100 + index}') is None)
         worker.wait_for_product_or_login = mock.Mock(return_value=None)
 
         def inspect_current(detail):
@@ -212,7 +191,7 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(worker.open_card.call_count, 2)
         self.assertEqual(events[-1], ('completed', {'count': 2, 'reason': 'done'}))
 
-    def test_mobile_card_login_stops_collection_immediately(self):
+    def test_wholesale_card_login_stops_collection_immediately(self):
         worker = Worker()
         list_info = {'state': 'ok', 'links': [], 'cards': ['商品甲'], 'card_keys': ['card-a']}
         worker.driver = SimpleNamespace(current_url=HOME + 'search_result.html')
@@ -248,7 +227,7 @@ class CollectorTest(unittest.TestCase):
         worker.driver = SimpleNamespace(current_url=listing)
         worker.search = lambda keyword, delay: list_info
         worker.open_card = mock.Mock(side_effect=lambda signature, index: setattr(
-            worker.driver, 'current_url', HOME + 'goods.html?goods_id=101') is None)
+            worker.driver, 'current_url', HOME + 'goods/detail/?gid=101') is None)
         worker.wait_for_product_or_login = mock.Mock(return_value='product')
         worker.return_to_list = lambda url, delay: setattr(worker.driver, 'current_url', listing)
         worker.stop.wait = mock.Mock(return_value=False)
@@ -278,9 +257,9 @@ class CollectorTest(unittest.TestCase):
 const extract = new Function(JSON.parse(require('fs').readFileSync(0,'utf8')));
 const element = innerText => ({innerText, getClientRects:()=>[{}]});
 global.getComputedStyle = () => ({visibility:'visible'});
-global.location = {pathname:'/goods.html'};
+global.location = {pathname:'/goods/detail/'};
 global.document = {
-  title:'拼多多', body:{innerText:'收纳盒\\n￥12.90 起\\n已拼 1.2万+件\\n商品评价 2.3万+\\n包邮'},
+  title:'拼多多', body:{innerText:'收纳盒\\n￥12.90 起\\n成交 1.2万+件\\n商品评价 2.3万+\\n包邮'},
   querySelector: () => null,
   querySelectorAll: s => s.includes('goods-name') ? [element('透明收纳盒')] :
     s.includes('mall-name') ? [element('收纳旗舰店')] :
@@ -291,7 +270,7 @@ document.body.innerText = '请拖动滑块';
 const blocked = extract(true);
 location.pathname = '/login.html'; document.body.innerText = '微信扫码登录';
 const login = extract(false);
-location.pathname = '/goods.html'; document.body.innerText = '手机登录\\n扫码登录\\n发送验证码';
+location.pathname = '/goods/detail/'; document.body.innerText = '手机登录\\n扫码登录\\n发送验证码';
 const observedLogin = extract(true);
 document.body.innerText = '';
 document.querySelectorAll = () => [];
@@ -303,7 +282,7 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
         row, blocker, login, observed_login, shell = json.loads(proc.stdout)
         self.assertEqual(row['title'], '透明收纳盒')
         self.assertEqual(row['price'], '￥12.90 起')
-        self.assertEqual(row['sales'], '已拼 1.2万+件')
+        self.assertEqual(row['sales'], '成交 1.2万+件')
         self.assertEqual(row['rating'], '商品评价 2.3万+')
         self.assertEqual(row['shop'], '收纳旗舰店')
         self.assertEqual(row['shipping'], '包邮')
@@ -316,7 +295,7 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
     def test_current_product_without_navigation(self):
         worker = Worker()
         worker.driver = SimpleNamespace(
-            current_url=HOME + 'goods.html?goods_id=12345',
+            current_url=HOME + 'goods/detail/?gid=12345',
             execute_script=lambda *args: {'state': 'ok', 'title': '收纳盒', 'image_url': ''})
         events = []
         worker.emit = lambda event, **data: events.append((event, data))
@@ -325,19 +304,19 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
         self.assertEqual(events[1][1]['product']['product_id'], '12345')
         self.assertEqual(events[-1][1], {'count': 1, 'reason': 'done'})
 
-    def test_mobile_source_link_is_canonicalized(self):
+    def test_wholesale_source_link_is_canonicalized(self):
         worker = Worker()
-        worker.driver = SimpleNamespace(current_url='https://mobile.yangkeduo.com/goods.html?goods_id=123')
+        worker.driver = SimpleNamespace(current_url='https://pifa.pinduoduo.com/goods/detail/?gid=123')
         events = []
         worker.emit = lambda event, **data: events.append(data)
         worker.record({'product_id': '123', 'title': '测试', 'image_url': ''}, 1, 1)
         self.assertEqual(events[0]['product']['product_url'],
-                         'https://mobile.yangkeduo.com/goods.html?goods_id=123')
+                         'https://pifa.pinduoduo.com/goods/detail/?gid=123')
 
     def test_current_page_id_must_match(self):
         worker = Worker()
         worker.driver = SimpleNamespace(
-            current_url=HOME + 'goods.html?goods_id=56789',
+            current_url=HOME + 'goods/detail/?gid=56789',
             execute_script=lambda *args: {'state': 'ok'})
         self.assertEqual(worker.inspect_current(True, '12345'), {'state': 'unexpected'})
         worker.driver.current_url = HOME
@@ -355,7 +334,7 @@ console.log(JSON.stringify([product, blocked, login, observedLogin, extract(true
     def test_current_category_list_follows_next_page_and_deduplicates(self):
         worker = Worker()
         first, second = HOME + 'search_result.html?search_key=x', HOME + 'search_result.html?search_key=x&page=2'
-        item1, item2 = (HOME + 'goods.html?goods_id=' + pid for pid in ('123', '456'))
+        item1, item2 = (HOME + 'goods/detail/?gid=' + pid for pid in ('123', '456'))
         worker.driver = SimpleNamespace(current_url=first)
         visited, events = [], []
         worker.emit = lambda event, **data: events.append((event, data))

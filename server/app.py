@@ -54,13 +54,17 @@ def clean_product(item):
     if not isinstance(source, str) or len(source) > 2048:
         raise ValueError('invalid product_url')
     url = urlsplit(source)
-    is_product = (url.scheme == 'https' and url.hostname in PRODUCT_HOSTS
-                  and url.username is None and url.port in (None, 443)
-                  and url.path in PRODUCT_PATHS
-                  and parse_qs(url.query).get('goods_id') == [pid])
-    if not is_product:
-        raise ValueError('only mobile.yangkeduo.com product links are supported')
-    product_url = f'https://mobile.yangkeduo.com/goods.html?goods_id={pid}'
+    if url.scheme != 'https' or url.username is not None or url.port not in (None, 443):
+        raise ValueError('invalid product URL origin')
+    query = parse_qs(url.query, keep_blank_values=True)
+    if (url.hostname == 'pifa.pinduoduo.com' and url.path.rstrip('/') == '/goods/detail'
+            and query.get('gid') == [pid]):
+        product_url = f'https://pifa.pinduoduo.com/goods/detail/?gid={pid}'
+    elif (url.hostname in PRODUCT_HOSTS and url.path in PRODUCT_PATHS
+          and query.get('goods_id') == [pid]):
+        product_url = f'https://mobile.yangkeduo.com/goods.html?goods_id={pid}'
+    else:
+        raise ValueError('unsupported Pinduoduo product link')
     row = {'product_id': pid, 'product_url': product_url}
     for key, maximum in FIELDS.items():
         value = item.get(key, '')

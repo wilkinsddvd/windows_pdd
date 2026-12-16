@@ -12,12 +12,11 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-HOME = 'https://mobile.yangkeduo.com/'
-PRODUCT_HOSTS = ('mobile.yangkeduo.com', 'mobile.pinduoduo.com')
-PRODUCT_PATHS = ('/goods.html', '/goods1.html', '/goods2.html', '/goods_detail.html')
+HOME = 'https://pifa.pinduoduo.com/'
+PRODUCT_HOST = 'pifa.pinduoduo.com'
 APP_DATA = (Path(os.getenv('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'PddPositive'
             if os.name == 'nt' else Path.home() / 'Library/Application Support/PddPositive')
-CHECKPOINT_FILE = Path(os.getenv('PDD_CHECKPOINT_FILE') or APP_DATA / 'collection-checkpoint.json')
+CHECKPOINT_FILE = Path(os.getenv('PDD_CHECKPOINT_FILE') or APP_DATA / 'pifa-collection-checkpoint.json')
 
 
 def site_url(value):
@@ -25,24 +24,20 @@ def site_url(value):
         url = urlsplit(value)
         host = url.hostname or ''
         if (url.scheme == 'https' and url.port in (None, 443) and url.username is None
-                and host in PRODUCT_HOSTS):
+                and host == PRODUCT_HOST):
             return url
-    except ValueError:
+    except (TypeError, ValueError):
         pass
     return None
 
 
 def product_id(value):
-    try:
-        url = urlsplit(value)
-    except (TypeError, ValueError):
-        return None
+    url = site_url(value)
     if not url:
         return None
-    if (url.scheme != 'https' or url.port not in (None, 443) or url.username is not None
-            or url.hostname not in PRODUCT_HOSTS or url.path not in PRODUCT_PATHS):
+    if url.path.rstrip('/') != '/goods/detail':
         return None
-    ids = parse_qs(url.query).get('goods_id', [])
+    ids = parse_qs(url.query, keep_blank_values=True).get('gid', [])
     return ids[0] if len(ids) == 1 and re.fullmatch(r'[1-9][0-9]{0,19}', ids[0]) else None
 
 
@@ -97,7 +92,7 @@ const collectCards = () => {
     const rect = el.getBoundingClientRect();
     const text = clean(el.innerText);
     return rect.width >= 100 && rect.width <= 650 && rect.height >= 100 &&
-      text.length <= 600 && /[¥￥]\s*\d|(?:已拼|已售|本店已拼)/.test(text);
+      text.length <= 600 && /[¥￥]\s*\d|(?:批发价|起批|已售|成交)/.test(text);
   };
   let cards = select('[data-uniqid]').filter(el => el.querySelector('img') && looksLikeCard(el));
   if (!cards.length) {
@@ -152,11 +147,11 @@ const title = titles.find(t => t && !genericTitle.test(t));
 if (!title) return {state:'empty'};
 const lead = lines.slice(0, Math.min(45, lines.findIndex(x=>/^(店铺推荐|猜你喜欢|为你推荐)$/.test(x)) < 0 ? 45 : lines.findIndex(x=>/^(店铺推荐|猜你喜欢|为你推荐)$/.test(x)))).join(' ');
 const match = (rx, text = lead) => (text.match(rx) || [''])[0];
-const price = match(/(?:¥|￥)\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/, first('[class*="goodsPrice" i],[class*="goods-price" i],[class*="group-price" i],[class*="price" i]')) || match(/[¥￥]\s*\d+(?:\.\d{1,2})?\s*起?/);
+const price = match(/(?:¥|￥)\s*\d+(?:\.\d{1,2})?(?:\s*[-–~～至]\s*[¥￥]?\s*\d+(?:\.\d{1,2})?)?\s*起?/, first('[class*="goodsPrice" i],[class*="goods-price" i],[class*="wholesale-price" i],[class*="price" i]')) || match(/[¥￥]\s*\d+(?:\.\d{1,2})?\s*起?/);
 const image = select('[class*="gallery" i] img,[class*="carousel" i] img,[class*="goods-image" i] img').map(i=>i.currentSrc || i.src).find(Boolean) || meta('og:image');
 const attributes = select('[class*="goods-attr" i] tr,[class*="goods-attr" i] [class*="item" i],[class*="goods-property" i] [class*="item" i]').map(e=>clean(e.innerText)).filter(t=>t && t.length <= 160);
 return {state:'ok', title:title.slice(0,500), price:clean(price), image_url:image,
-  sales:match(/(?:已拼|已售|销量[:：]?)\s*[\d.,]+\s*[万千]?[+＋]?\s*(?:件|人|笔)?/),
+  sales:match(/(?:成交|已售|销量[:：]?)\s*[\d.,]+\s*[万千]?[+＋]?\s*(?:件|人|笔)?/),
   rating:match(/(?:商品评价|累计评价|评价)\s*[（(:：]?\s*[\d.,]+\s*[万千]?[+＋]?[）)]?|好评率\s*\d+(?:\.\d+)?%/),
   shop:first('[class*="mall-name" i],[class*="shop-name" i],[class*="mallName" i]').slice(0,120),
   shipping:match(/(?:承诺)?\d+\s*(?:小时|天)(?:内)?发货|包邮|免运费/), attributes:[...new Set(attributes)].slice(0,50)};
@@ -578,7 +573,7 @@ class Worker:
         return self.inspect_current(detail, product_id(url) if detail else None)
 
     def search(self, keyword, delay):
-        """Enter a keyword in the mobile site's own visible search control."""
+        """Enter a keyword in the wholesale site's own visible search control."""
         from selenium.common.exceptions import TimeoutException
         from selenium.webdriver.common.by import By
         from selenium.webdriver.common.keys import Keys
@@ -590,51 +585,23 @@ class Worker:
         info = self.inspect_current(False)
         if info['state'] != 'ok':
             return info
-        deadline = time.monotonic() + 12
-        opened_search = False
-        field = None
+        deadline = time.monotonic() + 8
         while True:
             if self.stop.is_set():
                 return {'state': 'stopped'}
-            if '/login' in urlsplit(self.driver.current_url).path.lower():
-                return {'state': 'login'}
+            observed = self.inspect_current(False)
+            if observed['state'] != 'ok':
+                return observed
             fields = self.driver.find_elements(
                 By.CSS_SELECTOR,
                 'input[type="search"],input[placeholder*="搜索"],input[placeholder*="商品"],'
                 'input:not([type]):not([placeholder]),input[type="text"]')
             field = next((e for e in fields if e.is_displayed() and e.is_enabled()), None)
-            if field is None and opened_search:
-                observed = self.inspect_current(False)
-                if observed['state'] != 'ok':
-                    return observed
-            if field or time.monotonic() >= deadline or self.stop.is_set():
+            if field or time.monotonic() >= deadline:
                 break
-            if not opened_search:
-                # The mobile home page renders its search bar as a visible component
-                # backed by a hidden input. Clicking it opens the page with the real input.
-                control = self.driver.execute_script(r"""
-                    const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-                    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
-                    const candidates = [...document.querySelectorAll('div,[role="button"]')].filter(el => {
-                      if (!visible(el)) return false;
-                      const rect = el.getBoundingClientRect(), text = clean(el.innerText);
-                      return rect.top < 120 && rect.width > innerWidth * 0.45 &&
-                        rect.height >= 30 && rect.height <= 90 && el.querySelector('svg') &&
-                        text.length < 50 && !text.includes('App打开');
-                    }).sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height);
-                    if (candidates[0]) return candidates[0];
-                    const hit = document.elementFromPoint(innerWidth / 2, Math.min(30, innerHeight / 20));
-                    return hit || null;
-                """)
-                if control:
-                    # Use Selenium's native click. A synthetic element.click() is ignored
-                    # by some versions of the mobile search component.
-                    if not isinstance(control, bool):
-                        control.click()
-                    opened_search = True
             time.sleep(0.25)
         if field is None:
-            raise ValueError('未找到拼多多移动站搜索入口，请确认首页已加载完成或先在 Edge 中手动登录')
+            raise ValueError('未找到拼多多批发搜索框，请在 Edge 中打开批发站并确认页面已加载')
         field.clear()
         field.send_keys(keyword)
         buttons = self.driver.find_elements(
@@ -704,7 +671,7 @@ class Worker:
                 item['image_url'] = ''
         except ValueError:
             item['image_url'] = ''
-        item.update(product_url=f'{HOME}goods.html?goods_id={pid}',
+        item.update(product_url=f'{HOME}goods/detail/?gid={pid}',
                     captured_at=datetime.now(timezone.utc).isoformat())
         self.emit('product_collected', current=current, total=total, title=item['title'][:90], product=item)
 
@@ -735,7 +702,7 @@ class Worker:
         if current_list:
             url, keywords = '', ['']
         if url and not product_id(url):
-            raise ValueError('请输入拼多多移动站 HTTPS 商品详情页链接（mobile.yangkeduo.com/goods.html?goods_id=…）；其他站点链接不受支持')
+            raise ValueError('请输入拼多多批发站 HTTPS 商品详情页链接（pifa.pinduoduo.com/goods/detail/?gid=…）；其他站点链接不受支持')
         if not url and not keywords:
             raise ValueError('请输入品类/关键词或商品链接')
         pages = max(1, min(10, int(command.get('pages', 1))))
