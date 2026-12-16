@@ -107,6 +107,19 @@ class ApiTest(unittest.TestCase):
         item['updated_at'] = '2026-12-16T02:00:00'
         self.assertEqual(self.request('/v1/pool', 'POST', data={'items': [item]}).code, 400)
 
+    def test_settings_roundtrip_and_validation(self):
+        payload = {'updated_at': '2026-12-16T02:00:00Z',
+                   'selection_rules': [{'id': 'r1', 'name': '家居', 'keywords': '收纳,置物',
+                                        'action': 'include', 'enabled': True}],
+                   'work_logs': [{'id': 'l1', 'at': '2026-12-16T02:00:00Z',
+                                  'action': '新增选品规则', 'detail': '家居：收纳,置物'}]}
+        saved = json.load(self.request('/v1/settings', 'POST', data=payload))
+        self.assertEqual(saved['selection_rules'], payload['selection_rules'])
+        loaded = json.load(self.request('/v1/settings'))
+        self.assertEqual(loaded['work_logs'], payload['work_logs'])
+        payload['selection_rules'][0]['api_key'] = 'secret'
+        self.assertEqual(self.request('/v1/settings', 'POST', data=payload).code, 400)
+
     def test_desktop_worker_roundtrip(self):
         from pdd_collector import cloud_download_all, cloud_request
         token = 'a' * 64

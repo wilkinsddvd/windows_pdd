@@ -74,11 +74,21 @@ fn start_collector(
 }
 
 #[tauri::command]
+fn resume_collector(app: AppHandle, state: State<Collector>) -> Result<(), String> {
+    send(app, state, json!({"action": "resume"}))
+}
+
+#[tauri::command]
+fn collector_checkpoint(app: AppHandle, state: State<Collector>) -> Result<(), String> {
+    send(app, state, json!({"action": "checkpoint"}))
+}
+
+#[tauri::command]
 fn sync_cloud(app: AppHandle, state: State<Collector>, operation: String,
-    base: String, token: String, items: Vec<Value>, pool: Vec<Value>, batch_id: Option<String>,
+    base: String, token: String, items: Vec<Value>, pool: Vec<Value>, settings: Value, batch_id: Option<String>,
 ) -> Result<(), String> {
     send(app, state, json!({"action": "cloud", "operation": operation,
-        "base": base, "token": token, "items": items, "pool": pool, "batch_id": batch_id}))
+        "base": base, "token": token, "items": items, "pool": pool, "settings": settings, "batch_id": batch_id}))
 }
 
 #[tauri::command]
@@ -188,7 +198,8 @@ fn stop_collector(state: State<Collector>) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .manage(Collector::default())
-        .invoke_handler(tauri::generate_handler![start_login, start_collector, stop_collector, sync_cloud,
+        .invoke_handler(tauri::generate_handler![start_login, start_collector, resume_collector,
+            collector_checkpoint, stop_collector, sync_cloud,
             import_ozon, ozon_import_status, ozon_command, save_ozon_key, load_ozon_key, delete_ozon_key,
             save_cloud_token, load_cloud_token, delete_cloud_token])
         .run(tauri::generate_context!())

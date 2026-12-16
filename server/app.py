@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 PRODUCTS = '/v1/products'
 POOL = '/v1/pool'
+SETTINGS = '/v1/settings'
 MAX_BODY = 8 * 1024 * 1024
 MAX_POOL_ITEM = 512 * 1024
 FIELDS = {'title': 500, 'price': 120, 'sales': 120, 'rating': 120,
@@ -140,6 +141,8 @@ class ApiServer(ThreadingHTTPServer):
             conn.execute('''CREATE TABLE IF NOT EXISTS pool (
                 id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL,
                 payload TEXT NOT NULL)''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS settings (
+                id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)''')
         super().__init__(address, Handler)
 
     def connect(self):
@@ -184,6 +187,47 @@ class ApiServer(ThreadingHTTPServer):
                   json.dumps(row['payload'], ensure_ascii=False)) for row in rows])
             return conn.total_changes - before
 
+    def get_settings(self):
+        with closing(self.connect()) as conn, conn:
+            row = conn.execute('SELECT updated_at, payload FROM settings WHERE id=?',
+                               ('desktop_metadata',)).fetchone()
+        return {'updated_at': row[0], **json.loads(row[1])} if row else {
+            'updated_at': '1970-01-01T00:00:00+00:00', 'selection_rules': [], 'work_logs': []}
+
+    def save_settings(self, value):
+        rules, logs = value.get('selection_rules'), value.get('work_logs')
+        if not isinstance(rules, list) or len(rules) > 1000 or not isinstance(logs, list) or len(logs) > 500:
+            raise ValueError('invalid settings')
+        for rule in rules:
+            if (not isinstance(rule, dict) or not isinstance(rule.get('id'), str) or
+                    set(rule) != {'id', 'name', 'keywords', 'action', 'enabled'} or
+                    not isinstance(rule.get('name'), str) or len(rule['name']) > 200 or
+                    not isinstance(rule.get('keywords'), str) or len(rule['keywords']) > 4000 or
+                    rule.get('action') not in ('include', 'exclude') or
+                    not isinstance(rule.get('enabled'), bool)):
+                raise ValueError('invalid selection rule')
+        for entry in logs:
+            if (not isinstance(entry, dict) or not isinstance(entry.get('id'), str) or
+                    set(entry) != {'id', 'at', 'action', 'detail'} or
+                    not isinstance(entry.get('action'), str) or len(entry['action']) > 100 or
+                    not isinstance(entry.get('detail'), str) or len(entry['detail']) > 1000):
+                raise ValueError('invalid work log')
+            clean_timestamp(entry.get('at'), 'log timestamp')
+        try:
+            encoded = json.dumps({'selection_rules': rules, 'work_logs': logs},
+                                 ensure_ascii=False, allow_nan=False)
+            if len(encoded.encode('utf-8')) > 2 * 1024 * 1024:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError('invalid settings') from None
+        updated_at = clean_timestamp(value.get('updated_at'), 'updated_at')
+        with closing(self.connect()) as conn, conn:
+            conn.execute('''INSERT INTO settings(id, updated_at, payload) VALUES(?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, payload=excluded.payload
+                WHERE excluded.updated_at > settings.updated_at''',
+                ('desktop_metadata', updated_at, encoded))
+        return self.get_settings()
+
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
@@ -202,13 +246,15 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if not upload and url.path == '/health':
             return self.reply(200, {'status': 'ok'})
-        if url.path not in (PRODUCTS, POOL):
+        if url.path not in (PRODUCTS, POOL, SETTINGS):
             return self.reply(404, {'error': 'not found'})
         auth = self.headers.get('Authorization', '').encode('utf-8')
         if not hmac.compare_digest(auth, self.server.token):
             return self.reply(401, {'error': 'invalid API token'})
         try:
             if not upload:
+                if url.path == SETTINGS:
+                    return self.reply(200, self.server.get_settings())
                 params = parse_qs(url.query, max_num_fields=4)
                 limit = int(params.get('limit', ['50'])[0])
                 offset = int(params.get('offset', ['0'])[0])
@@ -220,6 +266,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= size <= MAX_BODY:
                 return self.reply(413, {'error': 'request body must be between 1 byte and 8 MiB'})
             data = json.loads(self.rfile.read(size))
+            if url.path == SETTINGS:
+                return self.reply(200, self.server.save_settings(data))
             items = data.get('items') if isinstance(data, dict) else None
             if not isinstance(items, list) or not 1 <= len(items) <= 100:
                 raise ValueError('expected 1 to 100 products')

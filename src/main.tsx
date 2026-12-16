@@ -38,28 +38,50 @@ const CLOUD_QUEUE_KEY = "pdd-cloud-upload-queue-v1";
 const CLOUD_LAST_UPLOAD_KEY = "pdd-cloud-last-upload";
 const OZON_STORES_KEY = "pdd-ozon-stores-v1";
 type PoolCloudRecord = { product_id: string; updated_at: string; deleted: boolean; payload: Product };
+type WorkLog = { id: string; at: string; action: string; detail: string };
+const LOG_KEY = "pdd-work-log-v1";
+function loadLogs(): WorkLog[] { try { return JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch { return []; } }
 type OzonStore = { id: string; name: string; clientId: string };
 type OzonWarehouse = { warehouse_id: number; name: string; status: string; is_rfbs: boolean };
 type OzonChat = { chat_id: string; status: string; type: string; unread_count: number; messages: Array<{message_id:string;created_at:string;data:string[];is_read:boolean;is_image:boolean;user:{id:string;type:string}}> };
-const tabs = ["采集工作台", "采集结果", "商品池", "云端同步", "使用说明"];
+type CollectionCheckpoint = { run_id: string; keyword: string; next_page: number; total_received: number; reason: string };
+function createStoreId(): string {
+  try {
+    if (globalThis.crypto?.randomUUID) return `store_${globalThis.crypto.randomUUID()}`;
+  } catch {
+    // Fall back for WebView versions that expose crypto without randomUUID.
+  }
+  const bytes = new Uint8Array(16);
+  try {
+    globalThis.crypto?.getRandomValues?.(bytes);
+  } catch {
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  }
+  return `store_${Date.now().toString(36)}_${Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("")}`;
+}
+const tabs = ["采集工作台", "采集结果", "商品池", "Ozon上架", "Ozon下架", "选品规则", "工作日志", "使用说明"];
+type SelectionRule = { id: string; name: string; keywords: string; action: "include" | "exclude"; enabled: boolean };
+const RULES_KEY = "pdd-selection-rules-v1";
+function loadRules(): SelectionRule[] { try { return JSON.parse(localStorage.getItem(RULES_KEY) || "[]"); } catch { return []; } }
 type CollectorEvent =
   | { event: "ready" | "started" }
   | { event: "browser_ready" | "warning" | "error" | "exited"; message: string }
+  | { event: "checkpoint_available"; run_id: string; keyword?: string; next_page: number; total_received: number; reason: string }
   | { event: "page_started"; page: number; keyword?: string }
   | { event: "product_collected"; product: Product; current: number; total: number; title: string }
-  | { event: "completed"; count: number; reason: string }
+  | { event: "completed"; count: number; reason: string; resumable?: boolean; next_page?: number; keyword?: string; total_received?: number }
   | { event: "cloud_error"; message: string; operation?: string; batch_id?: string | null }
-  | { event: "ozon_error"; message: string }
+  | { event: "ozon_error"; store_id: string; message: string; background?: boolean }
   | { event: "cloud_uploaded"; count: number; changed: number; batch_id?: string | null }
   | { event: "cloud_downloaded"; items: Product[]; total: number }
-  | { event: "cloud_synced"; products: Product[]; pool: PoolCloudRecord[]; product_total: number; pool_total: number; product_changed: number; pool_changed: number; synced_at: string }
-  | { event: "ozon_submitted"; count: number; task_id: number; store_id: string }
+  | { event: "cloud_synced"; products: Product[]; pool: PoolCloudRecord[]; settings: { updated_at: string; selection_rules: SelectionRule[]; work_logs: WorkLog[] }; product_total: number; pool_total: number; product_changed: number; pool_changed: number; synced_at: string }
+  | { event: "ozon_submitted"; count: number; task_id: number; store_id: string; offer_ids: string[] }
   | { event: "ozon_task_status"; task_id: string; store_id: string; result: { items?: Array<{offer_id:string;product_id?:number;status:string;errors?:Array<{message?:string;attribute_id?:number}>}> } }
   | { event: "ozon_validated"; store_id: string; valid: boolean }
   | { event: "ozon_warehouses"; store_id: string; warehouses: OzonWarehouse[] }
   | { event: "ozon_archive_result"; store_id: string; product_ids: number[]; archived: boolean; success: boolean }
   | { event: "ozon_stock_result"; store_id: string; items: Array<{product_id:number;updated:boolean;errors?:Array<{code?:string;message?:string}>}>; stock: number }
-  | { event: "ozon_messages"; store_id: string; chats: OzonChat[]; unread: number };
+  | { event: "ozon_messages"; store_id: string; chats: OzonChat[]; unread: number; background?: boolean };
 function loadProducts(): Product[] {
   try {
     const rows = JSON.parse(localStorage.getItem("pdd-products-v1") ?? "[]");
@@ -135,9 +157,23 @@ function App() {
     [delay, D] = useState(4),
     [limit, M] = useState(50),
     [phase, Q] = useState("idle"),
+    [checkpoint, setCheckpoint] = useState<CollectionCheckpoint | null>(null),
     [status, S] = useState("就绪：仅读取商品页面可见信息"),
     [products, A] = useState<Product[]>(loadProducts),
     [error, E] = useState("");
+  const [rules, setRules] = useState<SelectionRule[]>(loadRules);
+  const [logs, setLogs] = useState<WorkLog[]>(loadLogs);
+  const [settingsUpdatedAt, setSettingsUpdatedAt] = useState(() => localStorage.getItem("pdd-settings-updated-at") || "1970-01-01T00:00:00.000Z");
+  const [ruleDraft, setRuleDraft] = useState<SelectionRule>({id:"",name:"",keywords:"",action:"include",enabled:true});
+  useEffect(() => {
+    localStorage.setItem(RULES_KEY, JSON.stringify(rules));
+  }, [rules]);
+  useEffect(() => {
+    localStorage.setItem(LOG_KEY, JSON.stringify(logs.slice(0,500)));
+  }, [logs]);
+  const markSettingsChanged = () => { const stamp = new Date(Date.now() + 5).toISOString(); setSettingsUpdatedAt(stamp); localStorage.setItem("pdd-settings-updated-at", stamp); };
+  const logAction = (action: string, detail: string) => { markSettingsChanged(); setLogs(old => [{id:crypto.randomUUID(),at:new Date().toISOString(),action,detail},...old].slice(0,500)); };
+  const applyRules = (p: Product) => { const active = rules.filter(r => r.enabled); if (!active.length) return true; const title=p.title.toLocaleLowerCase(); const matching=active.filter(r=>r.keywords.split(/[，,\n]/).map(x=>x.trim().toLocaleLowerCase()).filter(Boolean).some(k=>title.includes(k))); const includes=active.filter(r=>r.action==="include"); return !matching.some(r=>r.action==="exclude") && (!includes.length || matching.some(r=>r.action==="include")); };
   const [cloudUrl, setCloudUrl] = useState(() => {
     const saved = localStorage.getItem(CLOUD_URL_KEY);
     return !saved || ["https://211.101.247.7", "http://127.0.0.1:8787"].includes(saved)
@@ -161,23 +197,27 @@ function App() {
   const cloudRunning = useRef(false);
   const uploadQueueRef = useRef(uploadQueue);
   const uploadInFlight = useRef<{ batchId: string; items: Array<{ product_id?: string; captured_at: string }> } | null>(null);
-  const syncData = useRef({ products, pool });
-  syncData.current = { products, pool };
+  const syncData = useRef({ products, pool, rules, logs, settingsUpdatedAt });
+  syncData.current = { products, pool, rules, logs, settingsUpdatedAt };
   const activePool = pool.filter((p) => !p.deleted_at);
   const [editing, setEditing] = useState<Product | null>(null);
   const [stores, setStores] = useState<OzonStore[]>(loadStores);
   const [selectedStoreId, setSelectedStoreId] = useState(() => localStorage.getItem("pdd-ozon-selected-store") || "");
+  const pendingStoreKey = useRef<{ id: string; apiKey: string } | null>(null);
   const [storeName, setStoreName] = useState("");
   const [ozon, setOzon] = useState({ clientId: "", apiKey: "" });
   const [ozonBusy, setOzonBusy] = useState(false);
   const [ozonStatus, setOzonStatus] = useState("");
-  const [ozonTask, setOzonTask] = useState("");
+  const [submittedTask, setOzonTask] = useState("");
+  const [ozonTaskStoreId, setOzonTaskStoreId] = useState("");
   const [warehouses, setWarehouses] = useState<OzonWarehouse[]>([]);
   const [warehouseId, setWarehouseId] = useState(0);
   const [stockQty, setStockQty] = useState(10);
   const [chats, setChats] = useState<OzonChat[]>([]);
   const [unread, setUnread] = useState(0);
-  const checkOzonStatus = async () => { if (!ozonTask || !ozon.clientId || !ozon.apiKey) return; setOzonBusy(true); setOzonStatus("正在查询导入状态…"); try { await invoke("ozon_import_status", { clientId: ozon.clientId.trim(), apiKey: ozon.apiKey.trim(), taskId: ozonTask, storeId: selectedStoreId }); } catch (e) { setOzonBusy(false); setOzonStatus(String(e)); } };
+  const ozonMessagePoll = useRef(false);
+  const ozonTask = (ozonTaskStoreId === selectedStoreId && submittedTask) || String(activePool.find(p => p.ozon_store_id === selectedStoreId && p.ozon_status === "导入中" && p.ozon_task_id)?.ozon_task_id || "");
+  const checkOzonStatus = async () => { if (!ozonTask || !selectedStoreId || !ozon.clientId || !ozon.apiKey) { setOzonStatus("当前店铺没有可查询的导入任务。"); return; } setOzonBusy(true); setOzonStatus("正在查询导入状态…"); try { await invoke("ozon_import_status", { clientId: ozon.clientId.trim(), apiKey: ozon.apiKey.trim(), taskId: ozonTask, storeId: selectedStoreId }); } catch (e) { setOzonBusy(false); setOzonStatus(String(e)); } };
   const busy = ["running", "opening", "stopping"].includes(phase);
   useEffect(() => {
     try {
@@ -195,9 +235,17 @@ function App() {
     if (!store) return;
     let cancelled = false;
     setStoreName(store.name);
+    const pending = pendingStoreKey.current;
+    if (pending?.id === store.id) {
+      // Keep a freshly entered key in memory when Credential Manager is unavailable.
+      pendingStoreKey.current = null;
+      setOzon({ clientId: store.clientId, apiKey: pending.apiKey });
+      return () => { cancelled = true; };
+    }
     setOzon({ clientId: store.clientId, apiKey: "" });
     void invoke<string | null>("load_ozon_key", { storeId: store.id }).then((key) => {
       if (!cancelled && key) setOzon({ clientId: store.clientId, apiKey: key });
+      else if (!cancelled) setOzonStatus("系统钥匙串中没有该店铺的 Api-Key，请输入后重新保存。");
     }).catch((e) => { if (!cancelled) setOzonStatus(`读取店铺密钥失败：${String(e)}`); });
     return () => { cancelled = true; };
   }, [selectedStoreId, stores]);
@@ -280,14 +328,19 @@ function App() {
       setOzonStatus("请填写店铺名称、数字 Client-Id 和 Api-Key。"); return;
     }
     setOzonBusy(true);
+    const apiKey = ozon.apiKey.trim();
+    const id = selectedStoreId || createStoreId();
+    const store = { id, name: storeName.trim(), clientId: ozon.clientId.trim() };
+    pendingStoreKey.current = { id, apiKey };
+    setStores((old) => old.some((row) => row.id === id) ? old.map((row) => row.id === id ? store : row) : [...old, store]);
+    setSelectedStoreId(id);
+    setOzon({ clientId: store.clientId, apiKey });
     try {
-      const id = selectedStoreId || `store_${crypto.randomUUID()}`;
-      await invoke("save_ozon_key", { storeId: id, apiKey: ozon.apiKey.trim() });
-      const store = { id, name: storeName.trim(), clientId: ozon.clientId.trim() };
-      setStores((old) => old.some((row) => row.id === id) ? old.map((row) => row.id === id ? store : row) : [...old, store]);
-      setSelectedStoreId(id);
+      await invoke("save_ozon_key", { storeId: id, apiKey });
       setOzonStatus("店铺已保存，Api-Key 已写入系统钥匙串。请点击「验证连接」。");
-    } catch (e) { setOzonStatus(String(e)); }
+    } catch (e) {
+      setOzonStatus(`店铺已新增，但 Api-Key 无法写入系统钥匙串：${String(e)}。当前会话仍可使用，重启后需重新输入 Api-Key。`);
+    }
     finally { setOzonBusy(false); }
   };
   const runOzonCommand = async (action: string, data: Record<string, unknown> = {}, message = "正在请求 Ozon…") => {
@@ -301,10 +354,14 @@ function App() {
   };
   useEffect(() => {
     if (!selectedStoreId || !ozon.clientId.trim() || !ozon.apiKey.trim() || navigator.onLine === false) return;
-    const poll = () => void invoke("ozon_command", {
+    const poll = () => {
+      if (ozonMessagePoll.current) return;
+      ozonMessagePoll.current = true;
+      void invoke("ozon_command", {
       action: "ozon_messages", storeId: selectedStoreId,
-      clientId: ozon.clientId.trim(), apiKey: ozon.apiKey.trim(), data: {},
-    }).catch(() => {});
+      clientId: ozon.clientId.trim(), apiKey: ozon.apiKey.trim(), data: { background: true },
+      }).catch(() => { ozonMessagePoll.current = false; });
+    };
     const first = window.setTimeout(poll, 2500);
     const timer = window.setInterval(poll, 30000);
     return () => { window.clearTimeout(first); window.clearInterval(timer); };
@@ -327,6 +384,8 @@ function App() {
           }
           setAutoRetryTick((tick) => tick + 1);
         } else if (ev === "ozon_error") {
+          if (e.background) { ozonMessagePoll.current = false; return; }
+          if (e.store_id !== selectedStoreId) return;
           setOzonBusy(false);
           setOzonStatus(e.message);
         } else if (ev === "cloud_uploaded") {
@@ -358,70 +417,96 @@ function App() {
           setCloudBusy(false);
           A(old => mergeCloudProducts(old, e.products));
           setPool(old => mergeCloudPool(old, e.pool));
+          setRules(e.settings.selection_rules || []);
+          setLogs(old => [...new Map([...old, ...(e.settings.work_logs || [])].map(x => [x.id,x])).values()].sort((a,b)=>b.at.localeCompare(a.at)).slice(0,500));
+          setSettingsUpdatedAt(e.settings.updated_at);
+          localStorage.setItem("pdd-settings-updated-at", e.settings.updated_at);
           setLastSync(e.synced_at);
           localStorage.setItem(CLOUD_LAST_SYNC_KEY, e.synced_at);
           setCloudStatus(`双向同步完成：商品库 ${e.product_total} 件，商品池 ${e.pool_total} 条；本次更新商品 ${e.product_changed} 件、商品池 ${e.pool_changed} 条`);
         } else if (ev === "ozon_submitted") {
-          setOzonBusy(false); setOzonTask(String(e.task_id)); setOzonStatus(`已提交 ${e.count} 件，任务 ID：${e.task_id}。请查询任务结果。`);
-          setPool(old => old.map(p => p.ozon_status === "待上架" ? touch({ ...p, ozon_status: "导入中", ozon_task_id: e.task_id, ozon_store_id: e.store_id }) : p));
+          if (e.store_id !== selectedStoreId) return;
+          setOzonBusy(false); logAction("Ozon提交商品", `${e.count} 件，任务 ${e.task_id}`); setOzonTask(String(e.task_id)); setOzonTaskStoreId(e.store_id); setOzonStatus(`已提交 ${e.count} 件，任务 ID：${e.task_id}。请查询任务结果。`);
+          const submittedOffers = new Set(e.offer_ids);
+          setPool(old => old.map(p => submittedOffers.has(p.offer_id || p.product_id || "") && !p.ozon_store_id
+            ? touch({ ...p, ozon_status: "导入中", ozon_task_id: e.task_id, ozon_store_id: e.store_id }) : p));
         } else if (ev === "ozon_task_status") {
+          if (e.store_id !== selectedStoreId) return;
           setOzonBusy(false);
           setOzonStatus((e.result.items || []).map(x => `${x.offer_id}: ${x.status}${x.product_id ? ` (product_id ${x.product_id})` : ""}${x.errors?.length ? ` — ${x.errors.map(y => y.message || `attribute ${y.attribute_id}`).join("; ")}` : ""}`).join("\n") || `任务 ${e.task_id} 暂无商品状态`);
           const byOffer = new Map((e.result.items || []).map(x => [x.offer_id, x]));
           setPool(old => old.map(p => {
             const r = byOffer.get(p.offer_id || p.product_id || "");
-            if (!r || (p.ozon_store_id && p.ozon_store_id !== e.store_id)) return p;
-            const status = r.status === "imported" ? "已创建" : r.status === "failed" ? "导入失败" : "导入中";
+            if (!r || p.ozon_store_id !== e.store_id || p.ozon_task_id !== Number(e.task_id)) return p;
+            const status = r.status === "imported" || r.status === "skipped" ? "已创建" : r.status === "failed" ? "导入失败" : "导入中";
             return touch({ ...p, ozon_status: status, ozon_import_status: r.status, ozon_product_id: r.product_id || p.ozon_product_id, ozon_store_id: e.store_id });
           }));
         } else if (ev === "ozon_validated") {
-          setOzonBusy(false); setOzonStatus("连接验证成功，Ozon 凭证和商品接口可用。");
+          if (e.store_id !== selectedStoreId) return;
+          setOzonBusy(false);
+          setOzonStatus(e.valid ? "连接验证成功，Ozon 凭证和商品接口可用。" : "连接验证未通过，请检查 Client-Id 和 Api-Key。");
         } else if (ev === "ozon_warehouses") {
+          if (e.store_id !== selectedStoreId) return;
           setOzonBusy(false); setWarehouses(e.warehouses);
           setWarehouseId(old => e.warehouses.some(w => w.warehouse_id === old) ? old : (e.warehouses[0]?.warehouse_id || 0));
           setOzonStatus(`已读取 ${e.warehouses.length} 个 FBS/rFBS 仓库。`);
         } else if (ev === "ozon_archive_result") {
+          if (e.store_id !== selectedStoreId) return;
           setOzonBusy(false); setOzonStatus(e.success ? (e.archived ? "归档下架已提交。" : "恢复上架已提交。") : "Ozon 未接受操作，请稍后查询商品状态。");
+          if (e.success) logAction(e.archived ? "Ozon归档下架" : "Ozon恢复商品", `${e.product_ids.length} 件`);
           if (e.success) setPool(old => old.map(p => p.ozon_store_id === e.store_id && p.ozon_product_id && e.product_ids.includes(p.ozon_product_id)
             ? touch({ ...p, ozon_status: e.archived ? "已归档" : "已创建" }) : p));
         } else if (ev === "ozon_stock_result") {
+          if (e.store_id !== selectedStoreId) return;
           setOzonBusy(false);
           const okIds = e.items.filter(x => x.updated).map(x => x.product_id);
           const failed = e.items.filter(x => !x.updated).length;
-          setPool(old => old.map(p => p.ozon_product_id && okIds.includes(p.ozon_product_id)
+          setPool(old => old.map(p => p.ozon_store_id === e.store_id && p.ozon_product_id && okIds.includes(p.ozon_product_id)
             ? touch({ ...p, ozon_status: e.stock > 0 ? "已入库" : "已创建" }) : p));
+          logAction("Ozon更新库存", `${okIds.length} 件成功，库存 ${e.stock}`);
           setOzonStatus(`库存已更新：成功 ${okIds.length} 件${failed ? `，失败 ${failed} 件` : ""}。`);
         } else if (ev === "ozon_messages") {
-          setOzonBusy(false); setChats(e.chats); setUnread(e.unread);
-          setOzonStatus(`已接收 ${e.chats.length} 个聊天，未读 ${e.unread} 条。`);
+          if (e.background) ozonMessagePoll.current = false;
+          if (e.store_id !== selectedStoreId) return;
+          setChats(e.chats); setUnread(e.unread);
+          if (!e.background) { setOzonBusy(false); setOzonStatus(`已接收 ${e.chats.length} 个聊天，未读 ${e.unread} 条。`); }
         } else if (ev === "browser_ready") {
           Q("ready");
           S(e.message);
+        } else if (ev === "checkpoint_available") {
+          setCheckpoint({ run_id: e.run_id, keyword: e.keyword || "", next_page: e.next_page,
+            total_received: e.total_received, reason: e.reason });
         } else if (ev === "ready") {
         } else if (ev === "started") {
           Q((phase) => (phase === "stopping" ? phase : "running"));
           S((message) => message === "正在停止采集" ? message : "采集任务已启动");
         } else if (ev === "product_collected") {
           const item = e.product;
-          A((old) => [
-            ...old.filter((x) => x.product_id !== item.product_id),
-            item,
-          ]);
-          enqueueUpload(item);
+          if (applyRules(item)) {
+            A((old) => [...old.filter((x) => x.product_id !== item.product_id), item]);
+            enqueueUpload(item);
+          } else { logAction("规则筛选", `排除商品：${item.title}`); }
           S(`已读取 ${e.current}/${e.total}：${e.title}`);
         } else if (ev === "page_started") S(`正在读取${e.keyword ? `「${e.keyword}」搜索结果` : "当前商品列表"}第 ${e.page} 页`);
         else if (ev === "warning") S(e.message);
         else if (ev === "completed") {
           Q("ready");
+          logAction("采集完成", `本轮取得 ${e.count} 件，${e.reason}`);
+          if (e.resumable && e.next_page && e.total_received !== undefined) {
+            setCheckpoint({ run_id: "", keyword: e.keyword || "", next_page: e.next_page,
+              total_received: e.total_received, reason: e.reason });
+          } else {
+            setCheckpoint(null);
+          }
           S(
             (
               {
-                stopped: `已停止，本轮取得 ${e.count} 件`,
-                login: "请在 Edge 完成登录后重新开始",
-                verification: "遇到验证，任务已停止；请在 Edge 处理后重新开始",
-                no_links: "列表未发现可读商品链接；请确认列表已加载，或打开详情后读取当前页",
+                stopped: `已停止，本轮取得 ${e.count} 件；断点已保存，可点击「继续采集」`,
+                login: "拼多多要求登录；断点已保存。请在 Edge 手动登录后点击「继续采集」",
+                verification: "检测到登录或安全验证；断点已保存。请人工处理后点击「继续采集」",
+                no_links: "列表未识别到商品卡片；请确认页面已加载完成并登录拼多多后重试",
                 not_listing: "当前是商品详情页。请先在 Edge 打开品类列表，或点「读取当前页」",
-                unexpected: "页面跳转或商品 ID 不一致，任务已停止",
+                unexpected: "页面异常跳转或商品 ID 不一致；已暂停，请人工检查后继续",
                 unavailable: "商品不可用",
                 not_product: "请先在采集窗口打开一个商品详情页",
                 empty:
@@ -446,6 +531,7 @@ function App() {
       },
     );
     void p.catch(() => E("请在 Tauri 桌面应用中运行，网页预览不支持采集。"));
+    void p.then(() => invoke("collector_checkpoint")).catch(() => {});
     return () => {
       void p.then((f) => f()).catch(() => {});
     };
@@ -453,6 +539,7 @@ function App() {
   const start = async (mode: "input" | "detail" | "list" = "input") => {
     const currentPage = mode === "detail";
     E("");
+    if (!currentPage) setCheckpoint(null);
     if (
       !currentPage &&
       (!Number.isInteger(pages) ||
@@ -478,6 +565,17 @@ function App() {
         currentPage,
         currentList: mode === "list",
       });
+    } catch (e) {
+      Q("ready");
+      E(String(e));
+    }
+  };
+  const resume = async () => {
+    if (!checkpoint) return;
+    E("");
+    Q("running");
+    try {
+      await invoke("resume_collector");
     } catch (e) {
       Q("ready");
       E(String(e));
@@ -565,6 +663,7 @@ function App() {
         operation, base: cloudUrl.trim(), token: cloudToken.trim(),
         items: operation === "upload" ? latest.products : operation === "sync" ? latest.products : [],
         pool: operation === "sync" ? poolRecords : [],
+        settings: { updated_at: latest.settingsUpdatedAt, selection_rules: latest.rules, work_logs: latest.logs.slice(0,500) },
         batchId: null,
       });
     } catch (e) {
@@ -587,6 +686,11 @@ function App() {
     // 商品和商品池通过 ref 读取最新值，避免每次同步结果返回后立即再次触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSync, syncMinutes, cloudToken, cloudUrl, autoRetryTick]);
+  useEffect(() => {
+    if (!autoSync || !cloudToken.trim() || !cloudUrl.trim()) return;
+    const timer = window.setTimeout(() => void syncCloud('sync'), 1200);
+    return () => window.clearTimeout(timer);
+  }, [rules, logs, settingsUpdatedAt]);
   const exportCsv = () => {
     const q = (v: unknown) => {
       let text = String(v ?? "");
@@ -644,10 +748,12 @@ function App() {
             onClick={() => T(x)}
             key={x}
           >
-            <i>{x === "采集工作台" ? "⌕" : x === "采集结果" ? "▦" : x === "商品池" ? "✦" : x === "云端同步" ? "⇅" : "ⓘ"}</i>
+            <i>{x === "采集工作台" ? "⌕" : x === "采集结果" ? "▦" : x === "商品池" ? "✦" : x.startsWith("Ozon") ? "◈" : x === "选品规则" ? "⚙" : x === "工作日志" ? "☷" : "ⓘ"}</i>
             {x}
           </button>
         ))}
+        <button className="nav" onClick={() => void syncCloud("sync")} disabled={cloudBusy || !cloudToken.trim()} title="从云端刷新商品和商品池"><i>↻</i>刷新云端</button>
+        <button className="nav" onClick={() => T("云端同步")}><i>⚙</i>云同步设置</button>
         <div className="aside-bottom">
           <b>{uploadQueue.length ? `待上传 ${uploadQueue.length} 件` : cloudToken.trim() ? "自动上传已启用" : "自动上传待配置"}</b>
           <small>云端 211.101.247.7</small>
@@ -752,6 +858,18 @@ function App() {
                     />
                   </label>
                 </div>
+                {checkpoint && (
+                  <div className="checkpoint-card" role="status">
+                    <b>发现可继续的采集断点</b>
+                    <span>
+                      {checkpoint.keyword ? `关键词「${checkpoint.keyword}」` : "当前任务"}
+                      ，第 {checkpoint.next_page} 页，已取得 {checkpoint.total_received} 件。
+                      {phase === "ready"
+                        ? "请确认已在 Edge 完成人工处理后点击「继续采集」。"
+                        : "请先点击「打开 Edge 并登录」，人工处理当前页面后再继续。"}
+                    </span>
+                  </div>
+                )}
                 <div className="actions">
                   <button
                     className="primary"
@@ -768,6 +886,13 @@ function App() {
                     onClick={() => void login()}
                   >
                     打开 Edge 并登录
+                  </button>
+                  <button
+                    className="secondary resume"
+                    disabled={busy || phase !== "ready" || !checkpoint}
+                    onClick={() => void resume()}
+                  >
+                    继续采集
                   </button>
                   <button
                     className="secondary"
@@ -842,7 +967,11 @@ function App() {
         {tab === "采集结果" && (
           <Results products={products} exportCsv={exportCsv} addToPool={addToPool} />
         )}
-        {tab === "商品池" && <ProductPool pool={activePool} onEdit={setEditing} onRemove={id => setPool(old => old.map(p => p.product_id === id ? touch(p, true) : p))} ozon={ozon} setOzon={setOzon} busy={ozonBusy} status={ozonStatus} taskId={ozonTask} onCheck={() => void checkOzonStatus()} onSubmit={() => void submitOzon(activePool.filter(p => p.ozon_status === "待上架"))} onMark={id => setPool(old => old.map(p => p.product_id === id ? touch({ ...p, ozon_status: p.ozon_status === "待上架" ? "待编辑" : "待上架" }) : p))} stores={stores} selectedStoreId={selectedStoreId} storeName={storeName} setStoreName={setStoreName} onSelectStore={id => { setOzonTask(""); setWarehouses([]); setWarehouseId(0); setSelectedStoreId(id); }} onNewStore={() => { setOzonTask(""); setSelectedStoreId(""); setStoreName(""); setOzon({clientId:"",apiKey:""}); setWarehouses([]); setWarehouseId(0); }} onSaveStore={() => void saveOzonStore()} onValidate={() => void runOzonCommand("ozon_validate", {}, "正在验证 Ozon 店铺连接…")} onWarehouses={() => void runOzonCommand("ozon_warehouses", {}, "正在读取 Ozon 仓库…")} warehouses={warehouses} warehouseId={warehouseId} setWarehouseId={setWarehouseId} stockQty={stockQty} setStockQty={setStockQty} onArchive={(items, archive) => void runOzonCommand("ozon_archive", { productIds: items.map(p => p.ozon_product_id), archive }, archive ? "正在归档下架…" : "正在恢复商品…")} onStock={items => void runOzonCommand("ozon_stock", { items, warehouseId, stock: stockQty }, "正在更新库存…")} chats={chats} unread={unread} onMessages={() => void runOzonCommand("ozon_messages", {}, "正在接收 Ozon 官方聊天消息…")} />}
+        {tab === "商品池" && <ProductPool pool={activePool} onEdit={setEditing} onRemove={id => setPool(old => old.map(p => p.product_id === id ? touch(p, true) : p))} ozon={ozon} setOzon={setOzon} busy={ozonBusy} status={ozonStatus} taskId={ozonTask} onCheck={() => void checkOzonStatus()} onSubmit={() => void submitOzon(activePool.filter(p => p.ozon_status === "待上架" && !p.ozon_store_id))} onMark={id => setPool(old => old.map(p => p.product_id === id ? touch({ ...p, ozon_status: p.ozon_status === "待上架" ? "待编辑" : "待上架" }) : p))} stores={stores} selectedStoreId={selectedStoreId} storeName={storeName} setStoreName={setStoreName} onSelectStore={id => { setOzonTask(""); setOzonTaskStoreId(""); setWarehouses([]); setWarehouseId(0); setChats([]); setUnread(0); setSelectedStoreId(id); }} onNewStore={() => { setOzonTask(""); setOzonTaskStoreId(""); setSelectedStoreId(""); setStoreName(""); setOzon({clientId:"",apiKey:""}); setWarehouses([]); setWarehouseId(0); setChats([]); setUnread(0); }} onSaveStore={() => void saveOzonStore()} onValidate={() => void runOzonCommand("ozon_validate", {}, "正在验证 Ozon 店铺连接…")} onWarehouses={() => void runOzonCommand("ozon_warehouses", {}, "正在读取 Ozon 仓库…")} warehouses={warehouses} warehouseId={warehouseId} setWarehouseId={setWarehouseId} stockQty={stockQty} setStockQty={setStockQty} onArchive={(items, archive) => void runOzonCommand("ozon_archive", { productIds: items.map(p => p.ozon_product_id), archive }, archive ? "正在归档下架…" : "正在恢复商品…")} onStock={items => void runOzonCommand("ozon_stock", { items, warehouseId, stock: stockQty }, "正在更新库存…")} chats={chats} unread={unread} onMessages={() => void runOzonCommand("ozon_messages", {}, "正在接收 Ozon 官方聊天消息…")} />}
+        {tab === "Ozon上架" && <ProductPool pool={activePool.filter(p => !p.ozon_product_id)} onEdit={setEditing} onRemove={id => setPool(old => old.map(p => p.product_id === id ? touch(p, true) : p))} ozon={ozon} setOzon={setOzon} busy={ozonBusy} status={ozonStatus} taskId={ozonTask} onCheck={() => void checkOzonStatus()} onSubmit={() => void submitOzon(activePool.filter(p => p.ozon_status === "待上架" && !p.ozon_store_id))} onMark={id => setPool(old => old.map(p => p.product_id === id ? touch({ ...p, ozon_status: p.ozon_status === "待上架" ? "待编辑" : "待上架" }) : p))} stores={stores} selectedStoreId={selectedStoreId} storeName={storeName} setStoreName={setStoreName} onSelectStore={id => { setOzonTask(""); setOzonTaskStoreId(""); setWarehouses([]); setWarehouseId(0); setChats([]); setUnread(0); setSelectedStoreId(id); }} onNewStore={() => { setOzonTask(""); setOzonTaskStoreId(""); setSelectedStoreId(""); setStoreName(""); setOzon({clientId:"",apiKey:""}); setWarehouses([]); setWarehouseId(0); setChats([]); setUnread(0); }} onSaveStore={() => void saveOzonStore()} onValidate={() => void runOzonCommand("ozon_validate", {}, "正在验证 Ozon 店铺连接…")} onWarehouses={() => void runOzonCommand("ozon_warehouses", {}, "正在读取 Ozon 仓库…")} warehouses={warehouses} warehouseId={warehouseId} setWarehouseId={setWarehouseId} stockQty={stockQty} setStockQty={setStockQty} onArchive={(items, archive) => void runOzonCommand("ozon_archive", { productIds: items.map(p => p.ozon_product_id), archive }, "正在归档下架…")} onStock={items => void runOzonCommand("ozon_stock", { items, warehouseId, stock: stockQty }, "正在更新库存…")} chats={chats} unread={unread} onMessages={() => void runOzonCommand("ozon_messages", {}, "正在接收聊天消息…")} />}
+        {tab === "Ozon下架" && <ProductPool pool={activePool.filter(p => p.ozon_product_id)} onEdit={setEditing} onRemove={id => setPool(old => old.map(p => p.product_id === id ? touch(p, true) : p))} ozon={ozon} setOzon={setOzon} busy={ozonBusy} status={ozonStatus} taskId={ozonTask} onCheck={() => void checkOzonStatus()} onSubmit={() => void submitOzon(activePool.filter(p => p.ozon_status === "待上架" && !p.ozon_store_id))} onMark={id => setPool(old => old.map(p => p.product_id === id ? touch({ ...p, ozon_status: p.ozon_status === "待上架" ? "待编辑" : "待上架" }) : p))} stores={stores} selectedStoreId={selectedStoreId} storeName={storeName} setStoreName={setStoreName} onSelectStore={id => { setOzonTask(""); setOzonTaskStoreId(""); setWarehouses([]); setWarehouseId(0); setChats([]); setUnread(0); setSelectedStoreId(id); }} onNewStore={() => { setOzonTask(""); setOzonTaskStoreId(""); setSelectedStoreId(""); setStoreName(""); setOzon({clientId:"",apiKey:""}); setWarehouses([]); setWarehouseId(0); setChats([]); setUnread(0); }} onSaveStore={() => void saveOzonStore()} onValidate={() => void runOzonCommand("ozon_validate")} onWarehouses={() => void runOzonCommand("ozon_warehouses")} warehouses={warehouses} warehouseId={warehouseId} setWarehouseId={setWarehouseId} stockQty={stockQty} setStockQty={setStockQty} onArchive={(items, archive) => void runOzonCommand("ozon_archive", { productIds: items.map(p => p.ozon_product_id), archive }, archive ? "正在归档下架…" : "正在恢复商品…")} onStock={items => void runOzonCommand("ozon_stock", { items, warehouseId, stock: stockQty })} chats={chats} unread={unread} onMessages={() => void runOzonCommand("ozon_messages")} />}
+        {tab === "工作日志" && <section className="panel results"><div className="panel-heading"><div><b>关键操作日志</b><small>最多保留 500 条，并随云端同步</small></div><button className="copy-link" onClick={()=>{if(confirm("清空本机工作日志？"))setLogs([])}}>清空本机日志</button></div>{logs.length ? logs.map(x=><article className="chat-card" key={x.id}><b>{x.action}</b><small>{new Date(x.at).toLocaleString()}</small><p>{x.detail}</p></article>) : <div className="empty"><b>暂无关键操作记录</b></div>}</section>}
+        {tab === "选品规则" && <section className="panel form-panel"><div className="panel-heading"><div><b>选品规则</b><small>采集到的标题按关键词自动筛选，空规则时不筛选</small></div><button className="secondary" onClick={()=>setRuleDraft({id:"",name:"",keywords:"",action:"include",enabled:true})}>新建规则</button></div><div className="ozon-fields"><label>规则名称<input value={ruleDraft.name} onChange={e=>setRuleDraft({...ruleDraft,name:e.target.value})}/></label><label>关键词（逗号/换行分隔）<input value={ruleDraft.keywords} onChange={e=>setRuleDraft({...ruleDraft,keywords:e.target.value})}/></label><label>匹配方式<select value={ruleDraft.action} onChange={e=>setRuleDraft({...ruleDraft,action:e.target.value as "include"|"exclude"})}><option value="include">命中才保留</option><option value="exclude">命中时排除</option></select></label></div><div className="actions"><button className="primary" disabled={!ruleDraft.name.trim()||!ruleDraft.keywords.trim()} onClick={()=>{const id=ruleDraft.id||crypto.randomUUID();setRules(old=>[...old.filter(r=>r.id!==id),{...ruleDraft,id}]);markSettingsChanged();logAction(ruleDraft.id?"修改选品规则":"新增选品规则",`${ruleDraft.name}：${ruleDraft.keywords}`);setRuleDraft({id:"",name:"",keywords:"",action:"include",enabled:true})}}>保存规则</button><button className="secondary" onClick={()=>{setRules([]);markSettingsChanged();logAction("清空选品规则","已删除全部规则")}}>清空规则</button></div>{rules.map(r=><article className="chat-card" key={r.id}><b>{r.name}</b><p>{r.action==="include"?"保留命中":"排除命中"}：{r.keywords}</p><div className="actions"><button className="secondary" onClick={()=>setRuleDraft(r)}>编辑</button><button className="secondary" onClick={()=>{setRules(old=>old.map(x=>x.id===r.id?{...x,enabled:!x.enabled}:x));markSettingsChanged();logAction(r.enabled?"停用选品规则":"启用选品规则",r.name)}}>{r.enabled?"停用":"启用"}</button><button className="copy-link" onClick={()=>{setRules(old=>old.filter(x=>x.id!==r.id));logAction("删除选品规则",r.name)}}>删除</button></div></article>)}</section>}
         {tab === "云端同步" && (
           <section className="panel form-panel">
             <div className="panel-heading">
@@ -1016,15 +1145,15 @@ function ProductPool({ pool, onEdit, onRemove, ozon, setOzon, busy, status, task
   onArchive: (items: Product[], archive: boolean) => void; onStock: (items: Product[]) => void;
   chats: OzonChat[]; unread: number; onMessages: () => void;
 }) {
-  const ready = pool.filter(p => p.ozon_status === "待上架").length;
+  const ready = pool.filter(p => p.ozon_status === "待上架" && !p.ozon_store_id).length;
   const stockReady = pool.filter(p => p.ozon_product_id && p.ozon_store_id === selectedStoreId && p.ozon_status !== "已归档");
   return <>
     <section className="panel form-panel">
       <div className="panel-heading"><div><b>Ozon 多店铺管理</b><small>店铺信息保存在本机，Api-Key 保存在系统钥匙串</small></div><span className="tag">Seller API</span></div>
       <div className="ozon-fields">
-        <label>当前店铺<select value={selectedStoreId} onChange={e => onSelectStore(e.target.value)}><option value="">＋ 新增店铺</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name} · {store.clientId}</option>)}</select></label>
+        <label>当前店铺<select disabled={busy} value={selectedStoreId} onChange={e => e.target.value ? onSelectStore(e.target.value) : onNewStore()}><option value="">＋ 新增店铺</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name} · {store.clientId}</option>)}</select></label>
         <label>店铺名称<input value={storeName} onChange={e => setStoreName(e.target.value)} placeholder="例如：俄罗斯家居店" /></label>
-        <label>Client-Id<input value={ozon.clientId} onChange={e => setOzon({...ozon,clientId:e.target.value})} placeholder="数字 Client-Id" /></label>
+        <label>Client-Id<input readOnly={!!selectedStoreId} value={ozon.clientId} onChange={e => setOzon({...ozon,clientId:e.target.value})} placeholder="数字 Client-Id" /></label>
         <label>Api-Key<input type="password" autoComplete="off" value={ozon.apiKey} onChange={e => setOzon({...ozon,apiKey:e.target.value})} placeholder="Ozon Seller API 密钥" /></label>
       </div>
       <div className="actions">
@@ -1079,13 +1208,8 @@ function ProductPool({ pool, onEdit, onRemove, ozon, setOzon, busy, status, task
   </>;
 }
 
-function ProductPoolOld({ pool, onEdit, onRemove, ozon, setOzon, busy, status, taskId, onCheck, onSubmit, onMark }: { pool: Product[]; onEdit: (p: Product) => void; onRemove: (id?: string) => void; ozon: {clientId:string;apiKey:string}; setOzon: (v: {clientId:string;apiKey:string}) => void; busy: boolean; status: string; taskId: string; onCheck: () => void; onSubmit: () => void; onMark: (id?: string) => void }) {
-  const ready = pool.filter(p => p.ozon_status === "待上架").length;
-  return <><section className="panel form-panel"><div className="panel-heading"><div><b>连接 Ozon 店铺</b><small>凭证仅保留在当前应用会话</small></div><span className="tag">Seller API</span></div><div className="ozon-fields"><label>Client-Id<input value={ozon.clientId} onChange={e => setOzon({...ozon,clientId:e.target.value})} placeholder="数字 Client-Id" /></label><label>Api-Key<input type="password" autoComplete="off" value={ozon.apiKey} onChange={e => setOzon({...ozon,apiKey:e.target.value})} placeholder="Ozon Seller API 密钥" /></label></div><div className="actions"><button className="primary" disabled={busy || !ready} onClick={onSubmit}>提交上架 · {ready} 件</button><button className="secondary" disabled={busy || !taskId} onClick={onCheck}>查询导入状态</button><button className="secondary" disabled={busy || !taskId} onClick={onCheck}>查询导入状态</button></div><p className="ozon-status" role="status">{status || "标记待上架商品后提交。每批最多 100 件。"}</p>{taskId && <small className="hint">最近任务 ID：{taskId}</small>}<small className="hint">使用 /v3/product/import 与 /v1/product/import/info。每件商品需有类目属性、价格、VAT、非零包装尺寸和重量；缺项会在提交前提示。导入成功不等于审核通过或开始销售。</small></section><section className="panel results"><div className="panel-heading"><div><b>Ozon 商品池</b><small>{pool.length} 件商品 · 编辑完成后准备上架</small></div><span className="tag">本地草稿</span></div>{!pool.length ? <div className="empty"><span>✦</span><b>商品池还是空的</b><small>从采集结果加入商品开始整理</small></div> : <div className="pool-grid">{pool.map(p => <article className="pool-card" key={p.product_id}><div className="pool-image">{p.image_url && <img src={p.image_url} alt="" />}</div><div className="pool-body"><span className="status-pill">{p.ozon_status || "待编辑"}</span><h3>{p.title}</h3><p>{p.description || "尚未填写 Ozon 商品详情"}</p><div className="pool-meta">{p.price || "未定价"} · ID {p.product_id}</div><div className="pool-actions"><button className="secondary" onClick={() => onEdit(p)}>编辑商品</button><button className="secondary" onClick={() => onMark(p.product_id)}>{p.ozon_status === "待上架" ? "取消待上架" : "标记待上架"}</button><button className="copy-link" onClick={() => onRemove(p.product_id)}>移出商品池</button></div></div></article>)}</div>}</section></>;
-}
-
 function EditProduct({ item, onChange, onSave, onClose, onImage }: { item: Product; onChange: (p: Product) => void; onSave: (p: Product) => void; onClose: () => void; onImage: (f: File) => void }) {
   const set = (key: keyof Product, value: string) => onChange({ ...item, [key]: value });
-  return <div className="modal-backdrop"><section className="edit-modal"><div className="panel-heading"><div><b>编辑 Ozon 商品</b><small>商品池草稿 · 属性 JSON 按 Ozon 类目属性结构填写</small></div><button className="copy-link" onClick={onClose}>关闭 ×</button></div><div className="edit-layout"><div><div className="edit-preview">{item.image_url && <img src={item.image_url} alt="商品主图" />}</div><label className="secondary upload-btn">上传/替换图片<input type="file" accept="image/*" onChange={e => e.target.files?.[0] && onImage(e.target.files[0])} /></label><small className="hint">Ozon 需要公开 JPG/PNG 图片链接；本地上传的 data URL 无法由 Ozon 服务器读取。</small></div><div><label className="field-title">Ozon 商品标题</label><input value={item.title} onChange={e => set("title", e.target.value)} /><label className="field-title">售价（RUB）</label><input value={item.price || ""} onChange={e => set("price", e.target.value)} placeholder="例如 1290" /><label className="field-title">商品详情</label><textarea rows={4} value={item.description || ""} onChange={e => set("description", e.target.value)} placeholder="商品描述" /><div className="ozon-fields"><label>类目 ID<input type="number" value={item.description_category_id || ""} onChange={e => onChange({...item,description_category_id:Number(e.target.value)||undefined})} /></label><label>类型 ID<input type="number" value={item.type_id || ""} onChange={e => onChange({...item,type_id:Number(e.target.value)||undefined})} /></label><label>VAT<input value={item.vat || ""} onChange={e => set("vat",e.target.value)} placeholder="0 / 0.1 / 0.2" /></label><label>条码<input value={item.barcode || ""} onChange={e => set("barcode",e.target.value)} /></label></div><div className="ozon-fields">{(["depth","width","height","weight"] as const).map(k=><label key={k}>{({depth:"包装深度 mm",width:"包装宽度 mm",height:"包装高度 mm",weight:"包装重量 g"})[k]}<input type="number" value={item[k] || ""} onChange={e => onChange({...item,[k]:Number(e.target.value)||undefined})} /></label>)}</div><label className="field-title">Ozon 属性 JSON（按类目必填属性）</label><textarea rows={5} value={JSON.stringify(item.ozon_attributes || [],null,2)} onChange={e=>{try { const v=JSON.parse(e.target.value); if(Array.isArray(v)) onChange({...item,ozon_attributes:v}); } catch { /* keep last valid structure */ }}} placeholder={'[{"id":9048,"complex_id":0,"values":[{"value":"品牌/货号"}]}]'} /></div></div><div className="actions"><button className="primary" onClick={() => onSave({ ...item, ozon_status: "待上架" })}>保存并标记待上架</button><button className="secondary" onClick={onClose}>取消</button></div></section></div>;
+  return <div className="modal-backdrop"><section className="edit-modal"><div className="panel-heading"><div><b>编辑 Ozon 商品</b><small>商品池草稿 · 属性 JSON 按 Ozon 类目属性结构填写</small></div><button className="copy-link" onClick={onClose}>关闭 ×</button></div><div className="edit-layout"><div><div className="edit-preview">{item.image_url && <img src={item.image_url} alt="商品主图" />}</div><label className="secondary upload-btn">上传/替换图片<input type="file" accept="image/*" onChange={e => e.target.files?.[0] && onImage(e.target.files[0])} /></label><small className="hint">Ozon 需要公开 JPG/PNG 图片链接。当前本地图片上传只用于预览，不能直接作为 Ozon 图片；请将处理后的图片上传到公开图床，再填写可访问链接。</small><label className="field-title">公开主图链接<input value={item.image_url || ""} onChange={e => set("image_url", e.target.value)} placeholder="https://.../image.jpg" /></label><label className="field-title">附图链接（每行一个）<textarea rows={3} value={(item.images || []).join("\n")} onChange={e => onChange({...item,images:e.target.value.split(/\r?\n/)})} placeholder="https://.../image-2.jpg" /></label></div><div><label className="field-title">Ozon 商品标题</label><input value={item.title} onChange={e => set("title", e.target.value)} /><label className="field-title">售价（RUB）</label><input value={item.price || ""} onChange={e => set("price", e.target.value)} placeholder="例如 1290" /><label className="field-title">商品详情</label><textarea rows={4} value={item.description || ""} onChange={e => set("description", e.target.value)} placeholder="商品描述" /><div className="ozon-fields"><label>类目 ID<input type="number" value={item.description_category_id || ""} onChange={e => onChange({...item,description_category_id:Number(e.target.value)||undefined})} /></label><label>类型 ID<input type="number" value={item.type_id || ""} onChange={e => onChange({...item,type_id:Number(e.target.value)||undefined})} /></label><label>VAT<input value={item.vat || ""} onChange={e => set("vat",e.target.value)} placeholder="0 / 0.1 / 0.2" /></label><label>条码<input value={item.barcode || ""} onChange={e => set("barcode",e.target.value)} /></label><label>划线价（选填，需高于售价）<input value={item.old_price || ""} onChange={e => set("old_price",e.target.value)} placeholder="留空则不传" /></label></div><div className="ozon-fields">{(["depth","width","height","weight"] as const).map(k=><label key={k}>{({depth:"包装深度 mm",width:"包装宽度 mm",height:"包装高度 mm",weight:"包装重量 g"})[k]}<input type="number" value={item[k] || ""} onChange={e => onChange({...item,[k]:Number(e.target.value)||undefined})} /></label>)}</div><label className="field-title">Ozon 属性 JSON（按类目必填属性）</label><textarea rows={5} value={JSON.stringify(item.ozon_attributes || [],null,2)} onChange={e=>{try { const v=JSON.parse(e.target.value); if(Array.isArray(v)) onChange({...item,ozon_attributes:v}); } catch { /* keep last valid structure */ }}} placeholder={'[{"id":9048,"complex_id":0,"values":[{"value":"品牌/货号"}]}]'} /></div></div><div className="actions"><button className="primary" onClick={() => onSave({ ...item, ozon_status: "待上架" })}>保存并标记待上架</button><button className="secondary" onClick={onClose}>取消</button></div></section></div>;
 }
 createRoot(document.getElementById("root")!).render(<App />);
